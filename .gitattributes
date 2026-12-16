@@ -1,0 +1,17 @@
+* text=auto
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.nro binary
+*.elf binary
+*.nacp binary
+*.exe binary
+*.dll binary
+*.cat binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
+drivers/vdd/MttVDD.inf binary
+drivers/vdd/MttVDD.cat binary
+drivers/vdd/MttVDD.dll binary
+drivers/vdd/nefconw.exe binary
