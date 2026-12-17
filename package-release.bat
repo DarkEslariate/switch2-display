@@ -38,7 +38,7 @@ if errorlevel 1 exit /b 1
 echo [3/3] Creating Switch2Display-Release.zip...
 set "S2D_OUT=%OUT%"
 set "S2D_ZIP=%ZIP%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; if (Test-Path -LiteralPath $env:S2D_ZIP) { Remove-Item -LiteralPath $env:S2D_ZIP -Force }; Compress-Archive -Path (Join-Path $env:S2D_OUT '*') -DestinationPath $env:S2D_ZIP -Force"
+python -c "import os, zipfile; o=os.environ['S2D_OUT']; z=os.environ['S2D_ZIP']; os.path.exists(z) and os.remove(z); zf=zipfile.ZipFile(z,'w',zipfile.ZIP_DEFLATED); [zf.write(os.path.join(r,f), os.path.relpath(os.path.join(r,f), o).replace(os.sep,'/')) for r,_,fs in os.walk(o) for f in fs]; zf.close()"
 if errorlevel 1 (
     echo Failed to create ZIP archive.
     exit /b 1
