@@ -13,13 +13,13 @@ Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or w
 
 - Nintendo Switch 2 with kaiHEN and ounce-hbmenu
 - Windows 10 or 11 (x64)
-- A USB-C data cable for wired USB streaming, or both devices on the same Wi-Fi network
+- A USB-C data cable connected to the Switch 2's **bottom USB-C port** for wired USB streaming, or both devices on the same Wi-Fi network. The top USB-C port is hardware-wired strictly for USB host/charging and does not expose USB gadget/device mode to homebrew.
 - Administrator permission once for the first-time driver setup
 
 ## Quick Start
 
 1. **Switch 2:** Copy `switch2-display.nro` to your SD card (for example `sdmc:/switch/switch2-display.nro`) and launch it from **ounce-hbmenu**.
-2. **Connect:** Plug the Switch 2 into your PC with a USB-C data cable, or put both devices on the same Wi-Fi network. If using USB, keep `switch2-display.nro` running so the PC can see the `057E:3000` device.
+2. **Connect:** Plug the Switch 2's **bottom USB-C port** into your PC with a USB-C data cable, or put both devices on the same Wi-Fi network. The top USB-C port is hardware-wired strictly for USB host/charging and does not expose USB gadget/device mode to homebrew. If using USB, keep `switch2-display.nro` running so the PC can see the `057E:3000` device.
 3. **Windows:** Run `Switch2Display.exe`.
 4. **First-time setup:** If Windows has only one extended display, the app offers to run **one-click setup**. Accept it, or run `setup.bat` at any time. Setup:
    - Installs the bundled **Virtual Display Driver (MttVDD)** and enables Windows **Extend** display mode
@@ -73,7 +73,8 @@ Setup logs to `%TEMP%\Switch2Display-setup.log`.
 
 ### Notes
 
-- Use a USB-C **data** cable; charge-only cables will not expose the device.
+- Use a USB-C **data** cable in the Switch 2's **bottom USB-C port**; charge-only cables will not expose the device. The top USB-C port is hardware-wired strictly for USB host/charging and does not support USB gadget/device mode for homebrew.
+- **Kickstand/tabletop tip:** Use a **90-degree right-angle USB-C adapter or right-angle USB-C cable** on the bottom port so the Switch 2 can rest flat on its kickstand while wired. Alternatively, stream over TCP/Wi-Fi and use the top USB-C port for charging or a USB-C Ethernet adapter.
 - If the virtual display does not appear immediately after setup, wait a few seconds or restart `Switch2Display.exe`. A reboot may occasionally be needed on first driver install.
 - If Windows reports a missing `VCRUNTIME140.dll` while installing the virtual display driver, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
 - Wi-Fi/TCP streaming needs no drivers at all.
