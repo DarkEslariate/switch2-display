@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define S2D_APP_VERSION "1.1.0"
+#define S2D_APP_VERSION "1.1.1"
 
 #define S2D_MAGIC       0x44325753u  
 #define S2D_VERSION     2u

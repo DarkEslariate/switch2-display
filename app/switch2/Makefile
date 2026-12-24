@@ -9,7 +9,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := Switch 2 Display
 APP_AUTHOR  := InkFell
-APP_VERSION := 1.1.0
+APP_VERSION := 1.1.1
 
 TARGET      := switch2-display
 ICON        := icon.jpg

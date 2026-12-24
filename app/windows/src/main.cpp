@@ -668,14 +668,6 @@ int main(int argc, char** argv) {
     }
 
     const MonitorInfo& target_mon = monitors[monitor_idx];
-    // Only change the refresh rate of our virtual display. Never touch a
-    // physical monitor (changing the primary to 60 Hz was a regression).
-    if (isVddDisplayDevice(target_mon.name)) {
-        requestDisplayRefreshRateForDevice(target_mon.name,
-                                           target_mon.width, target_mon.height,
-                                           120, 60);
-        restorePhysicalDisplayModes(saved_modes, "after virtual display mode change");
-    }
     uint16_t stream_w = 0, stream_h = 0;
     computeTargetDims(target_mon.width, target_mon.height, req_w, req_h, stream_w, stream_h);
     g_stream_w.store(stream_w);
@@ -720,24 +712,23 @@ int main(int argc, char** argv) {
     HostTransport transport;
     const std::string mode_str = (mode == TransportMode::UsbOnly) ? "usb" :
                                  (mode == TransportMode::TcpOnly) ? "tcp" : "auto";
-    const std::string connect_status = "Connecting to Switch 2 (mode=" + mode_str + ")...";
-    std::string last_connect_status;
-    auto printConnectStatusOnce = [&](const std::string& msg) {
-        if (msg == last_connect_status)
-            return;
-        last_connect_status = msg;
-        std::printf("%s\n", msg.c_str());
-        std::fflush(stdout);
-    };
-    printConnectStatusOnce(connect_status);
+    std::printf("Connecting to Switch 2 (mode=%s)...\n", mode_str.c_str());
+    std::fflush(stdout);
 
+    // Keep the connection wait responsive on the rest of the desktop.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    int attempt = 0;
     while (!g_stop.load()) {
+        ++attempt;
+        std::printf("Attempt %d\n", attempt);
+        std::fflush(stdout);
         if (transport.connect(mode, tcp_host, port, S2D_USB_VID, S2D_USB_PID))
             break;
-        printConnectStatusOnce(connect_status);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        // Wait 3 seconds between attempts (interruptible by Ctrl+C / Exit).
+        for (int i = 0; i < 30 && !g_stop.load(); i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    last_connect_status.clear();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 
     if (g_stop.load()) {
         cap.shutdown();
@@ -752,6 +743,16 @@ int main(int argc, char** argv) {
 
     std::printf("Connected via %s! Streaming (Ctrl+C or Switch hotkey to stop)...\n",
                 transport.peerDescription().c_str());
+
+    // Only change the refresh rate of our virtual display, and only once the
+    // Switch is actually connected, so the desktop is not reconfigured/flashing
+    // while waiting for the connection. Never touch a physical monitor.
+    if (isVddDisplayDevice(target_mon.name)) {
+        requestDisplayRefreshRateForDevice(target_mon.name,
+                                           target_mon.width, target_mon.height,
+                                           120, 60);
+        restorePhysicalDisplayModes(saved_modes, "after virtual display mode change");
+    }
 
     AudioQueue audio_q;
     std::atomic<uint32_t> audio_seq{ 0 };

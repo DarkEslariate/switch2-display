@@ -43,7 +43,9 @@ public:
 private:
     bool connectUsb(uint16_t vid, uint16_t pid);
     bool connectTcp(const std::string& host, uint16_t port);
-    std::string discoverSwitchIp(uint16_t port);
+    std::string discoverSwitchIp(uint16_t port, bool thorough);
+
+    unsigned tcp_discovery_attempts_ = 0;
 
     ActiveTransport active_ = ActiveTransport::None;
     std::string peer_desc_;

@@ -1,6 +1,6 @@
 # Switch 2 Display
 
-**Current version: v1.1.0**
+**Current version: v1.1.1**
 
 Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or wireless extended monitor for Windows.
 
@@ -11,6 +11,12 @@ Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or w
 - **One-click, fully silent Windows driver setup** for the virtual extended display and Switch 2 USB device (no Zadig GUI required)
 - **Clean disconnect:** the virtual display is removed from Windows when the session ends or the connection is lost, and physical monitor refresh rates are restored (never reset to ~60 Hz)
 - **System tray controls** for resolution, audio, driver setup, and exit
+
+## What's New in v1.1.1
+
+- **Smoother, quieter connection retries:** the console now prints one stacked `Attempt 1`, `Attempt 2`, ... line every 3 seconds instead of repeating discovery phase messages. Connection scanning runs at below-normal priority, uses only cheap UDP broadcasts on most attempts, and only probes local subnets over TCP occasionally in smaller, paced batches.
+- **Less stutter, screen flashing, and mouse lag while waiting for the Switch 2:** the virtual display's 120 Hz switch is deferred until the Switch actually connects, and subnet probing is much lighter.
+- **Versioning:** the Switch 2 app now shows `Switch 2 Display v1.1.1`, and the NRO metadata / homebrew menu reports version `1.1.1` by InkFell.
 
 ## What's New in v1.1.0
 
@@ -41,7 +47,7 @@ Once setup is complete, `Switch2Display.exe` starts streaming the secondary disp
 
 ### Wi-Fi / Mobile Hotspot
 
-Wi-Fi streaming works without any driver. On startup the host asks every active IPv4 adapter (Ethernet, Wi-Fi, and the Windows Mobile Hotspot adapter at `192.168.137.x`) to find the Switch 2: it sends limited and per-subnet directed UDP broadcasts, then a unicast UDP sweep of the local subnet(s), and finally a non-blocking TCP probe of port `19815`. This handles multi-homed PCs where `255.255.255.255` is not routed to the hotspot adapter. The Switch 2 side refreshes its displayed IP address and retries opening its sockets if Wi-Fi connects after the app launch. You can still force an address with `--host <ip>`.
+Wi-Fi streaming works without any driver. On startup the host asks every active IPv4 adapter (Ethernet, Wi-Fi, and the Windows Mobile Hotspot adapter at `192.168.137.x`) to find the Switch 2: it sends limited and per-subnet directed UDP broadcasts every 3 seconds (`Attempt 1`, `Attempt 2`, ...), and every third attempt also runs a light, paced non-blocking TCP probe of port `19815` across the local subnet(s). This handles multi-homed PCs where `255.255.255.255` is not routed to the hotspot adapter while keeping the desktop responsive during the wait. The Switch 2 side refreshes its displayed IP address and retries opening its sockets if Wi-Fi connects after the app launch. You can still force an address with `--host <ip>`.
 
 ## Switch 2 Controls
 

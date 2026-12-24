@@ -17,18 +17,6 @@ static const GUID kGuidWinUsb = {
     0xDEE824EF, 0x729B, 0x4A0E, { 0x9C, 0x14, 0xB7, 0x11, 0x7D, 0x33, 0xA8, 0x17 }
 };
 
-static std::string g_last_status_msg;
-static void printStatusOnce(const std::string& msg) {
-    if (msg == g_last_status_msg)
-        return;
-    g_last_status_msg = msg;
-    std::printf("%s\n", msg.c_str());
-    std::fflush(stdout);
-}
-static void resetStatusOnce() {
-    g_last_status_msg.clear();
-}
-
 static std::string toUpper(std::string s) {
     for (char& c : s) c = (char)std::toupper((unsigned char)c);
     return s;
@@ -386,8 +374,9 @@ std::string probeTcpPorts(const std::vector<uint32_t>& hosts, uint16_t port) {
         uint32_t ip;
     };
     u_long nb = 1;
-    const size_t kBatch = 256;
+    const size_t kBatch = 64;
     const size_t kMaxHosts = 2048;
+    const int kPollMs = 400;
 
     for (size_t start = 0; start < hosts.size() && start < kMaxHosts; start += kBatch) {
         std::vector<Probe> probes;
@@ -418,7 +407,7 @@ std::string probeTcpPorts(const std::vector<uint32_t>& hosts, uint16_t port) {
         if (probes.empty())
             continue;
 
-        ULONGLONG deadline = GetTickCount64() + 900;
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)kPollMs;
         while (!probes.empty()) {
             ULONGLONG now = GetTickCount64();
             if (now >= deadline)
@@ -463,20 +452,21 @@ std::string probeTcpPorts(const std::vector<uint32_t>& hosts, uint16_t port) {
         }
         for (auto& p : probes)
             closesocket(p.s);
+        // Yield between batches so probing never starves the desktop/input stack.
+        Sleep(8);
     }
     return {};
 }
 
 } // namespace
 
-std::string HostTransport::discoverSwitchIp(uint16_t port) {
+std::string HostTransport::discoverSwitchIp(uint16_t port, bool thorough) {
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (u == INVALID_SOCKET)
         return {};
 
     BOOL bcast = TRUE;
     setsockopt(u, SOL_SOCKET, SO_BROADCAST, (const char*)&bcast, sizeof(bcast));
-    // Avoid ICMP port-unreachable turning into WSAECONNRESET on unicast sweeps.
     BOOL new_behavior = FALSE;
     DWORD bytes_returned = 0;
     WSAIoctl(u, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
@@ -486,8 +476,8 @@ std::string HostTransport::discoverSwitchIp(uint16_t port) {
 
     auto subnets = collectLocalIPv4Subnets();
 
-    // Phase 1: limited broadcast + subnet directed broadcasts. This is enough
-    // for normal LANs and works with most hotspot interfaces.
+    // Phase 1: limited broadcast + per-subnet directed broadcasts. This is
+    // very light and covers normal LANs plus the Windows Mobile Hotspot.
     std::vector<uint32_t> bcast_targets;
     bcast_targets.push_back(0xFFFFFFFFu);
     for (const auto& sn : subnets) {
@@ -497,34 +487,23 @@ std::string HostTransport::discoverSwitchIp(uint16_t port) {
     }
 
     std::string found_ip;
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < 2; attempt++) {
         sendDiscoveryDatagrams(u, port, bcast_targets);
-        if (waitForDiscoveryReply(u, 350, found_ip)) {
+        if (waitForDiscoveryReply(u, 250, found_ip)) {
             closesocket(u);
             return found_ip;
         }
     }
-
-    // Phase 2: unicast UDP discovery sweep over local /24 (or larger) subnets.
-    // Useful when Windows Mobile Hotspot or the access point filters broadcast.
-    auto sweep_targets = collectUnicastSweepTargets(subnets);
-    if (!sweep_targets.empty()) {
-        printStatusOnce("[tcp] Broadcast discovery found no Switch; probing local subnet(s)...");
-        for (int attempt = 0; attempt < 2; attempt++) {
-            sendDiscoveryDatagrams(u, port, sweep_targets);
-            if (waitForDiscoveryReply(u, 600, found_ip)) {
-                closesocket(u);
-                return found_ip;
-            }
-        }
-    }
     closesocket(u);
 
-    // Phase 3: last-resort TCP probe of the Switch listening port on local hosts.
-    if (!sweep_targets.empty()) {
-        printStatusOnce("[tcp] UDP discovery failed; probing TCP port " +
-                        std::to_string((unsigned)port) + " on local subnet(s)...");
-        std::string tcp_ip = probeTcpPorts(sweep_targets, port);
+    if (!thorough)
+        return {};
+
+    // Phase 2 (occasionally, to keep the system responsive): probe the Switch
+    // listening port on local hosts. Helps when a network filters broadcasts.
+    auto probe_targets = collectUnicastSweepTargets(subnets);
+    if (!probe_targets.empty()) {
+        std::string tcp_ip = probeTcpPorts(probe_targets, port);
         if (!tcp_ip.empty())
             return tcp_ip;
     }
@@ -541,12 +520,13 @@ bool HostTransport::connectTcp(const std::string& host_in, uint16_t port) {
 
     std::string target_ip = host_in;
     if (target_ip.empty()) {
-        printStatusOnce("[tcp] Discovering Switch 2 on local network (UDP " +
-                        std::to_string((unsigned)port) + ")...");
-        target_ip = discoverSwitchIp(port);
+        ++tcp_discovery_attempts_;
+        // Every third attempt also scans local subnets over TCP; the other
+        // attempts use only the cheap UDP broadcast to avoid desktop stutter.
+        const bool thorough = (tcp_discovery_attempts_ % 3 == 2);
+        target_ip = discoverSwitchIp(port, thorough);
         if (target_ip.empty())
             return false;
-        printStatusOnce("[tcp] Found Switch 2 at " + target_ip);
     }
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -584,8 +564,6 @@ bool HostTransport::connect(TransportMode mode, const std::string& tcp_host, uin
     if (mode == TransportMode::Auto || mode == TransportMode::UsbOnly) {
         if (connectUsb(usb_vid, usb_pid)) {
             bool ok = sendPacket(S2D_PKT_HELLO, S2D_FMT_NONE, 0, 0, 0, nullptr, 0);
-            if (ok)
-                resetStatusOnce();
             return ok;
         }
         if (mode == TransportMode::UsbOnly)
@@ -595,8 +573,6 @@ bool HostTransport::connect(TransportMode mode, const std::string& tcp_host, uin
     if (mode == TransportMode::Auto || mode == TransportMode::TcpOnly) {
         if (connectTcp(tcp_host, port)) {
             bool ok = sendPacket(S2D_PKT_HELLO, S2D_FMT_NONE, 0, 0, 0, nullptr, 0);
-            if (ok)
-                resetStatusOnce();
             return ok;
         }
     }
