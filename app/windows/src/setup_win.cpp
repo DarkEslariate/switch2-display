@@ -1,4 +1,5 @@
 #include "setup_win.hpp"
+#include "display_win.hpp"
 
 #include <shellapi.h>
 #include <cstdio>
@@ -166,11 +167,16 @@ bool launchSetupExternalElevatedAndWait(DWORD& exitCode, bool pauseChild) {
 }
 
 int runSetupMode() {
-    if (setupIsElevated())
-        return runSetupScriptBlocking();
-
-    DWORD code = 1;
-    if (!launchSetupExternalElevatedAndWait(code, true))
-        return 1;
-    return (int)code;
+    auto saved_modes = capturePhysicalDisplayModes();
+    int rc = 1;
+    if (setupIsElevated()) {
+        rc = runSetupScriptBlocking();
+    } else {
+        DWORD code = 1;
+        if (launchSetupExternalElevatedAndWait(code, true))
+            rc = (int)code;
+    }
+    Sleep(300);
+    restorePhysicalDisplayModes(saved_modes, "after setup");
+    return rc;
 }

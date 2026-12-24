@@ -3,6 +3,7 @@
 #include "h264_enc.hpp"
 #include "audio_capture.hpp"
 #include "setup_win.hpp"
+#include "display_win.hpp"
 #include "resource.h"
 #include "protocol.h"
 #include "lz4_tiny.h"
@@ -25,6 +26,7 @@
 #include <vector>
 
 static std::atomic<bool> g_stop{ false };
+static std::atomic<bool> g_cleanup_done{ false };
 static std::atomic<int> g_mode_height{ 0 };  
 static std::atomic<int> g_mode_fps{ 0 };     
 static std::atomic<int> g_target_fps{ 120 };  
@@ -36,8 +38,14 @@ static AudioCapture* g_tray_audio = nullptr;
 static std::string g_tray_audio_device;
 static std::function<void(const int16_t*, size_t)> g_tray_audio_cb;
 
-static BOOL WINAPI onConsoleCtrl(DWORD) {
+static BOOL WINAPI onConsoleCtrl(DWORD type) {
     g_stop.store(true);
+    if (type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+        // Give the main thread a few seconds to finish cleanup (disconnect the
+        // virtual display and restore the physical display modes).
+        for (int i = 0; i < 90 && !g_cleanup_done.load(); i++)
+            Sleep(50);
+    }
     return TRUE;
 }
 
@@ -161,7 +169,7 @@ static size_t buildTilePacket(const uint8_t* nv12, uint16_t w, uint16_t h,
 
 static void printUsage(const char* exe) {
     std::printf(
-        "Switch 2 Wired Display - Windows Host Companion (v2)\n"
+        "Switch 2 Display v" S2D_APP_VERSION " - Windows Host Companion\n"
         "Usage: %s [options]\n\n"
         "Options:\n"
         "  --list                       List monitors, USB devices and audio devices, then exit\n"
@@ -397,60 +405,6 @@ static void trayThreadMain() {
     UnregisterClassA(wc.lpszClassName, wc.hInstance);
 }
 
-static void ensureExtendedTopology() {
-    if (GetSystemMetrics(SM_CMONITORS) >= 2)
-        return;
-    LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr,
-                               SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_ALLOW_CHANGES);
-    if (rc == ERROR_SUCCESS)
-        std::printf("[display] Enabled Windows Extend display topology\n");
-}
-
-static int requestDisplayRefreshRate(const MonitorInfo& mon, int desired_hz, int fallback_hz) {
-    DEVMODEA cur = {};
-    cur.dmSize = sizeof(cur);
-    if (!EnumDisplaySettingsA(mon.name.c_str(), ENUM_CURRENT_SETTINGS, &cur)) {
-        std::printf("[display] Could not query refresh rate for %s\n", mon.name.c_str());
-        return 0;
-    }
-    int cur_hz = (int)cur.dmDisplayFrequency;
-    if (cur_hz == desired_hz) {
-        std::printf("[display] %s already running at %d Hz\n", mon.name.c_str(), cur_hz);
-        return cur_hz;
-    }
-
-    auto apply_hz = [&](int hz) -> bool {
-        DEVMODEA dm = {};
-        dm.dmSize = sizeof(dm);
-        for (DWORD i = 0; EnumDisplaySettingsA(mon.name.c_str(), i, &dm); i++) {
-            if ((int)dm.dmPelsWidth != mon.width || (int)dm.dmPelsHeight != mon.height ||
-                (int)dm.dmBitsPerPel != 32 || (int)dm.dmDisplayFrequency != hz)
-                continue;
-            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-            if (ChangeDisplaySettingsExA(mon.name.c_str(), &dm, nullptr, CDS_TEST, nullptr) !=
-                DISP_CHANGE_SUCCESSFUL)
-                return false;
-            if (ChangeDisplaySettingsExA(mon.name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) !=
-                DISP_CHANGE_SUCCESSFUL)
-                return false;
-            return true;
-        }
-        return false;
-    };
-
-    if (apply_hz(desired_hz)) {
-        std::printf("[display] Set %s to %d Hz\n", mon.name.c_str(), desired_hz);
-        return desired_hz;
-    }
-    std::printf("[display] %d Hz mode not exposed on %s; falling back to %d Hz\n",
-                desired_hz, mon.name.c_str(), fallback_hz);
-    if (fallback_hz > 0 && cur_hz != fallback_hz && apply_hz(fallback_hz)) {
-        std::printf("[display] Set %s to %d Hz fallback\n", mon.name.c_str(), fallback_hz);
-        return fallback_hz;
-    }
-    return cur_hz;
-}
-
 static bool hasSecondaryMonitor(const std::vector<MonitorInfo>& monitors) {
     for (const auto& m : monitors) {
         if (!m.is_primary)
@@ -564,8 +518,65 @@ int main(int argc, char** argv) {
     g_audio_enabled.store(audio_enabled);
     g_target_fps.store(max_fps);
 
-    if (!list_only)
-        ensureExtendedTopology();
+    std::vector<SavedDisplayMode> saved_modes;
+    bool display_cleanup_armed = false;
+    auto cleanupDisplay = [&]() {
+        if (!display_cleanup_armed)
+            return;
+        display_cleanup_armed = false;
+        // Restore physical modes before detaching: changing the primary mode can
+        // make the VDD driver re-expose its monitors, so the virtual display is
+        // detached last and verified afterwards.
+        for (int pass = 0; pass < 3; pass++) {
+            restorePhysicalDisplayModes(saved_modes, "after disconnect");
+            detachVddDisplays();
+            if (hasActiveVddDisplay()) {
+                Sleep(150);
+                continue;
+            }
+            // Make sure a second mode restore does not bring the VDD back.
+            restorePhysicalDisplayModes(saved_modes, "after virtual display disconnect");
+            if (!hasActiveVddDisplay())
+                break;
+            Sleep(150);
+        }
+        if (hasActiveVddDisplay())
+            detachVddDisplays();
+    };
+    struct DisplayCleanupScope {
+        std::function<void()> fn;
+        ~DisplayCleanupScope() {
+            if (fn)
+                fn();
+        }
+    } display_cleanup_scope{ [&]() { cleanupDisplay(); } };
+
+    // Attach exactly one virtual display and restore physical modes. If the
+    // mode restore makes the VDD driver re-expose a duplicate monitor, the
+    // second pass removes it again and keeps the physical refresh rate intact.
+    auto stabilizeVirtualDisplay = [&](const char* why) {
+        for (int pass = 0; pass < 3; pass++) {
+            bool attached = ensureVddDisplayAttached();
+            ensureExtendedTopology();
+            Sleep(300);
+            restorePhysicalDisplayModes(saved_modes, why);
+            if (activeVddDisplayDevices().size() > 1) {
+                Sleep(150);
+                continue;
+            }
+            Sleep(150);
+            if (activeVddDisplayDevices().size() <= 1 || !attached)
+                break;
+        }
+        restorePhysicalDisplayModes(saved_modes, why);
+    };
+
+    if (!list_only) {
+        // Remember physical monitor modes before touching topology or the VDD.
+        saved_modes = capturePhysicalDisplayModes();
+        display_cleanup_armed = true;
+        stabilizeVirtualDisplay("after startup topology");
+    }
 
     auto monitors = ScreenCapture::enumerateMonitors();
     auto printMonitors = [&monitors]() {
@@ -597,8 +608,15 @@ int main(int argc, char** argv) {
             DWORD setup_rc = 1;
             bool launched = launchSetupExternalElevatedAndWait(setup_rc);
             if (launched && ((int)setup_rc == 0 || (int)setup_rc == 2)) {
-                ensureExtendedTopology();
-                monitors = ScreenCapture::enumerateMonitors();
+                stabilizeVirtualDisplay("after setup");
+                for (int i = 0; i < 40; i++) {
+                    monitors = ScreenCapture::enumerateMonitors();
+                    if (hasSecondaryMonitor(monitors))
+                        break;
+                    Sleep(250);
+                }
+            } else if (launched) {
+                restorePhysicalDisplayModes(saved_modes, "after setup");
             }
             if (!launched) {
                 MessageBoxA(nullptr,
@@ -630,8 +648,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (monitor_idx < 0)
-        monitor_idx = ScreenCapture::findDefaultSecondaryMonitor(monitors);
+    if (monitor_idx < 0) {
+        // Prefer our own MttVDD virtual display if several secondary/virtual
+        // monitors are attached; otherwise fall back to the first secondary.
+        int vdd_idx = -1;
+        for (size_t i = 0; i < monitors.size(); i++) {
+            if (!monitors[i].is_primary && isVddDisplayDevice(monitors[i].name)) {
+                vdd_idx = (int)i;
+                break;
+            }
+        }
+        monitor_idx = (vdd_idx >= 0) ? vdd_idx
+                                     : ScreenCapture::findDefaultSecondaryMonitor(monitors);
+    }
     if (monitor_idx < 0 || monitor_idx >= (int)monitors.size()) {
         std::fprintf(stderr, "Invalid monitor index %d.\n", monitor_idx);
         timeEndPeriod(1);
@@ -639,7 +668,14 @@ int main(int argc, char** argv) {
     }
 
     const MonitorInfo& target_mon = monitors[monitor_idx];
-    requestDisplayRefreshRate(target_mon, 120, 60);
+    // Only change the refresh rate of our virtual display. Never touch a
+    // physical monitor (changing the primary to 60 Hz was a regression).
+    if (isVddDisplayDevice(target_mon.name)) {
+        requestDisplayRefreshRateForDevice(target_mon.name,
+                                           target_mon.width, target_mon.height,
+                                           120, 60);
+        restorePhysicalDisplayModes(saved_modes, "after virtual display mode change");
+    }
     uint16_t stream_w = 0, stream_h = 0;
     computeTargetDims(target_mon.width, target_mon.height, req_w, req_h, stream_w, stream_h);
     g_stream_w.store(stream_w);
@@ -704,9 +740,12 @@ int main(int argc, char** argv) {
     last_connect_status.clear();
 
     if (g_stop.load()) {
+        cap.shutdown();
         transport.disconnect(false);
         if (tray_thread.joinable())
             tray_thread.join();
+        cleanupDisplay();
+        g_cleanup_done.store(true);
         timeEndPeriod(1);
         return 0;
     }
@@ -1215,9 +1254,16 @@ int main(int argc, char** argv) {
     if (enc_thread.joinable())
         enc_thread.join();
 
+    cap.shutdown();
     transport.disconnect(true);
     if (tray_thread.joinable())
         tray_thread.join();
+
+    // Remove (detach) the virtual display and put physical monitors back to the
+    // refresh rate/resolution they had before the session started.
+    cleanupDisplay();
+    g_cleanup_done.store(true);
+
     if (conn_lost)
         std::printf("\nConnection lost.\n");
     std::printf("\nStopped.\n");

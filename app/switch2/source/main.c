@@ -231,7 +231,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 const char* lines[] = {
-                    "Switch 2 Wired Display v2",
+                    "Switch 2 Display v" S2D_APP_VERSION,
                     kaihen_line,
                     "",
                     line_usb,

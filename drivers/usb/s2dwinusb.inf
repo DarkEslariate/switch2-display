@@ -1,0 +1,40 @@
+; Switch 2 Display - WinUSB driver package for Nintendo Switch 2 (057E:3000)
+[Strings]
+ProviderName = "Switch2Display"
+DeviceName   = "Nintendo Switch 2 Display"
+SvcDesc      = "WinUSB generic driver for Nintendo Switch 2 Display"
+DeviceGUID   = "{dee824ef-729b-4a0e-9c14-b7117d33a817}"
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "USBDevice"
+ClassGuid   = {88bae032-5a81-49f0-bc3d-a4ff138216d6}
+Provider    = %ProviderName%
+CatalogFile = s2dwinusb.cat
+DriverVer   = 12/24/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Switch2Display,NTamd64,NTarm64
+
+[Switch2Display.NTamd64]
+%DeviceName% = WinUSB_Install, USB\VID_057E&PID_3000
+
+[Switch2Display.NTarm64]
+%DeviceName% = WinUSB_Install, USB\VID_057E&PID_3000
+
+[WinUSB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[WinUSB_Install.HW]
+Include = winusb.inf
+Needs   = WINUSB.NT.HW
+AddReg  = WinUSB_AddReg
+
+[WinUSB_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,%DeviceGUID%
+
+[WinUSB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services

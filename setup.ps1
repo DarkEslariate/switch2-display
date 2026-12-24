@@ -132,7 +132,7 @@ function Import-CatalogCertificate {
             foreach ($cert in $certs) {
                 $cer = Join-Path $tmp ($cert.Thumbprint + '.cer')
                 [System.IO.File]::WriteAllBytes($cer, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-                Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' -ErrorAction Stop | Out-Null
+                Import-TrustedCertificateFile -CertPath $cer
             }
             Write-Info ("Trusted publisher certificate(s) imported ({0})." -f $certs.Count)
         } finally {
@@ -141,6 +141,21 @@ function Import-CatalogCertificate {
     } catch {
         Write-Warn ("Could not import the driver catalog certificate: {0}" -f $_.Exception.Message)
     }
+}
+
+function Import-TrustedCertificateFile {
+    param([string]$CertPath)
+    if (-not (Test-Path -LiteralPath $CertPath)) { return $false }
+    $ok = $true
+    foreach ($store in @('Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root')) {
+        try {
+            Import-Certificate -FilePath $CertPath -CertStoreLocation $store -ErrorAction Stop | Out-Null
+        } catch {
+            $ok = $false
+            Write-Warn ("Could not import certificate into {0}: {1}" -f $store, $_.Exception.Message)
+        }
+    }
+    return $ok
 }
 
 function Install-Vdd {
@@ -311,21 +326,145 @@ function Install-Vdd {
 
 function Enable-ExtendTopology {
     if ($DryRun) {
-        Write-Info '[dry-run] Would call SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_ALLOW_CHANGES).'
+        Write-Info '[dry-run] Would save physical display modes, call SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_ALLOW_CHANGES), then restore the saved refresh rates/resolutions.'
         return $true
     }
     try {
         if (-not ('S2DDisplayTopology' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+public sealed class S2DSavedDisplayMode {
+    public string Device;
+    public int Width;
+    public int Height;
+    public int Bpp;
+    public int Hz;
+}
 public static class S2DDisplayTopology {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public struct DEVMODE {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion;
+        public short dmDriverVersion;
+        public short dmSize;
+        public short dmDriverExtra;
+        public int dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public int dmDisplayOrientation;
+        public int dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel;
+        public int dmPelsWidth;
+        public int dmPelsHeight;
+        public int dmDisplayFlags;
+        public int dmDisplayFrequency;
+        public int dmICMMethod;
+        public int dmICMIntent;
+        public int dmMediaType;
+        public int dmDitherType;
+        public int dmReserved1;
+        public int dmReserved2;
+        public int dmPanningWidth;
+        public int dmPanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+    private static extern bool EnumDisplayDevicesA(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+    private static extern bool EnumDisplaySettingsA(string lpszDeviceName, uint iModeNum, ref DEVMODE lpDevMode);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+    private static extern int ChangeDisplaySettingsExA(string lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+
+    private static bool IsVdd(DISPLAY_DEVICE dd) {
+        string id = (dd.DeviceID ?? "").ToUpperInvariant();
+        string name = (dd.DeviceString ?? "").ToUpperInvariant();
+        return id.Contains("MTTVDD") || name.Contains("MTT1337") || name.Contains("VDD BY MTT");
+    }
+    public static S2DSavedDisplayMode[] CapturePhysicalModes() {
+        List<S2DSavedDisplayMode> list = new List<S2DSavedDisplayMode>();
+        uint i = 0;
+        while (true) {
+            DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+            dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevicesA(null, i, ref dd, 0)) break;
+            i++;
+            if ((dd.StateFlags & 0x1) == 0) continue;
+            if (IsVdd(dd)) continue;
+            DEVMODE dm = new DEVMODE();
+            dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (!EnumDisplaySettingsA(dd.DeviceName, 0xFFFFFFFF, ref dm)) continue;
+            S2DSavedDisplayMode sm = new S2DSavedDisplayMode();
+            sm.Device = dd.DeviceName;
+            sm.Width = dm.dmPelsWidth;
+            sm.Height = dm.dmPelsHeight;
+            sm.Bpp = dm.dmBitsPerPel;
+            sm.Hz = dm.dmDisplayFrequency;
+            list.Add(sm);
+        }
+        return list.ToArray();
+    }
+    private static bool FindMode(string device, S2DSavedDisplayMode sm, bool requireBpp, out DEVMODE found) {
+        found = new DEVMODE();
+        for (uint m = 0; ; m++) {
+            DEVMODE dm = new DEVMODE();
+            dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (!EnumDisplaySettingsA(device, m, ref dm)) break;
+            if (dm.dmPelsWidth == sm.Width && dm.dmPelsHeight == sm.Height &&
+                dm.dmDisplayFrequency == sm.Hz && (!requireBpp || dm.dmBitsPerPel == sm.Bpp)) {
+                found = dm;
+                return true;
+            }
+        }
+        return false;
+    }
+    public static int RestorePhysicalModes(S2DSavedDisplayMode[] saved) {
+        int restored = 0;
+        if (saved == null) return 0;
+        foreach (S2DSavedDisplayMode sm in saved) {
+            DEVMODE cur = new DEVMODE();
+            cur.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (!EnumDisplaySettingsA(sm.Device, 0xFFFFFFFF, ref cur)) continue;
+            if (cur.dmPelsWidth == sm.Width && cur.dmPelsHeight == sm.Height &&
+                cur.dmBitsPerPel == sm.Bpp && cur.dmDisplayFrequency == sm.Hz) continue;
+            DEVMODE mode;
+            bool ok = FindMode(sm.Device, sm, true, out mode);
+            if (!ok) ok = FindMode(sm.Device, sm, false, out mode);
+            if (!ok) continue;
+            mode.dmFields = 0x80000 | 0x100000 | 0x40000 | 0x400000;
+            int rc = ChangeDisplaySettingsExA(sm.Device, ref mode, IntPtr.Zero, 0x1, IntPtr.Zero);
+            if (rc == 0) restored++;
+        }
+        return restored;
+    }
 }
 '@
         }
+        $savedModes = [S2DDisplayTopology]::CapturePhysicalModes()
         $rc = [S2DDisplayTopology]::SetDisplayConfig(0, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0x484)
+        Start-Sleep -Milliseconds 500
+        $restored = [S2DDisplayTopology]::RestorePhysicalModes($savedModes)
+        if ($restored -gt 0) {
+            Write-Info ("Restored {0} physical display mode(s) after topology change." -f $restored)
+        }
         if ($rc -eq 0) {
             Write-Ok 'Windows display topology set to Extend.'
             return $true
@@ -404,28 +543,132 @@ function Set-WinUsbDriver {
     }
 
     Write-Info 'Switch 2 USB device found, but it is not bound to WinUSB yet.'
+    $usbDir = Join-Path $DriversDir 'usb'
+    $infName = 's2dwinusb.inf'
+    $catName = 's2dwinusb.cat'
+    $cerName = 's2dwinusb.cer'
+    $srcInf = Join-Path $usbDir $infName
+    $srcCat = Join-Path $usbDir $catName
+    $srcCer = Join-Path $usbDir $cerName
     $workDir = Join-Path $env:TEMP ("Switch2Display-USB-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
     try {
-        $wdi = $null
-        $candidates = @(
-            (Join-Path $DriversDir 'usb\wdi-simple.exe'),
-            (Join-Path $ScriptDir 'wdi-simple.exe')
-        )
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath $candidate) { $wdi = $candidate; break }
-        }
-        if (-not $wdi) {
-            try {
-                $asset = Get-LatestAsset -Repo 'pbatard/libwdi' -Pattern '^wdi-simple.*\.exe$' -Label 'wdi-simple'
-                $wdi = Join-Path $workDir 'wdi-simple.exe'
-                Save-File -Url $asset.browser_download_url -Path $wdi
-            } catch {
-                Write-Info 'No official wdi-simple.exe release asset is available.'
-                $wdi = $null
+        if (Test-Path -LiteralPath $srcInf) {
+            if ($DryRun) {
+                Write-Info ("[dry-run] Would trust the bundled Switch2Display certificate and run: pnputil /add-driver {0} /install" -f $infName)
+                $script:UsbStatus = 'ready'
+                return
             }
+            Copy-Item -LiteralPath $srcInf -Destination (Join-Path $workDir $infName) -Force
+            if (Test-Path -LiteralPath $srcCat) {
+                Copy-Item -LiteralPath $srcCat -Destination (Join-Path $workDir $catName) -Force
+            } else {
+                Write-Warn ("Bundled catalog {0} is missing." -f $catName)
+                $script:UsbStatus = 'failed'
+                return
+            }
+            $dstInf = Join-Path $workDir $infName
+            $dstCat = Join-Path $workDir $catName
+            $dstCer = Join-Path $workDir $cerName
+            if (Test-Path -LiteralPath $srcCer) {
+                Copy-Item -LiteralPath $srcCer -Destination $dstCer -Force
+                Import-TrustedCertificateFile -CertPath $dstCer | Out-Null
+            } else {
+                Import-CatalogCertificate -CatPath $dstCat
+            }
+
+            Write-Info 'Installing WinUSB driver for Switch 2 (no GUI required)...'
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            Push-Location -LiteralPath $workDir
+            try {
+                $out = & pnputil.exe /add-driver $infName /install 2>&1
+                $code = $LASTEXITCODE
+            } finally {
+                Pop-Location
+                $ErrorActionPreference = $prevPref
+            }
+            if ($out) {
+                foreach ($line in $out) {
+                    $text = $line.ToString()
+                    if ($text.Trim()) { Write-SetupLog ("  " + $text) }
+                }
+            }
+            if ($code -ne 0) {
+                Write-Warn ("pnputil returned exit code {0}." -f $code)
+            }
+
+            for ($i = 0; $i -lt 12; $i++) {
+                if (Test-WinUsbBound) { break }
+                Start-Sleep -Milliseconds 500
+            }
+
+            if (-not (Test-WinUsbBound)) {
+                $nefconw = Join-Path $DriversDir 'vdd\nefconw.exe'
+                if (Test-Path -LiteralPath $nefconw) {
+                    Write-Info 'Retrying WinUSB binding with the bundled nefcon helper...'
+                    $prevPref = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    try {
+                        $nefOut = & $nefconw --install-driver --inf-path $dstInf 2>&1
+                        $nefCode = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $prevPref
+                    }
+                    if ($nefOut) {
+                        foreach ($line in $nefOut) {
+                            $text = $line.ToString()
+                            if ($text.Trim()) { Write-SetupLog ("  " + $text) }
+                        }
+                    }
+                    if ($nefCode -ne 0) {
+                        Write-Warn ("nefconw returned exit code {0}." -f $nefCode)
+                    }
+                    for ($i = 0; $i -lt 8; $i++) {
+                        if (Test-WinUsbBound) { break }
+                        Start-Sleep -Milliseconds 500
+                    }
+                }
+            }
+
+            if (-not (Test-WinUsbBound)) {
+                # Force the device to re-enumerate so Windows picks up the staged WinUSB package.
+                foreach ($dev in @(Get-SwitchUsbDevices)) {
+                    $id = Get-DeviceId $dev
+                    if (-not $id) { continue }
+                    try {
+                        Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop | Out-Null
+                        Start-Sleep -Milliseconds 400
+                        Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop | Out-Null
+                    } catch {
+                        Write-Info ("Could not restart USB device {0}: {1}" -f $id, $_.Exception.Message)
+                    }
+                }
+                for ($i = 0; $i -lt 16; $i++) {
+                    if (Test-WinUsbBound) { break }
+                    Start-Sleep -Milliseconds 500
+                }
+            }
+
+            if (Test-WinUsbBound) {
+                Write-Ok 'Switch 2 USB interface is now bound to WinUSB.'
+                $script:UsbStatus = 'ready'
+                return
+            }
+            Write-Warn 'The WinUSB driver was staged, but Windows has not switched the Switch 2 over to it yet.'
+            Write-Info 'Unplug and reconnect the Switch 2 USB-C cable, then run setup.bat again. Wi-Fi streaming works without any USB driver.'
+            $script:UsbStatus = 'failed'
+            return
         }
 
+        # Optional legacy fallback when someone supplied wdi-simple.exe manually.
+        $wdi = $null
+        foreach ($candidate in @(
+            (Join-Path $usbDir 'wdi-simple.exe'),
+            (Join-Path $ScriptDir 'wdi-simple.exe')
+        )) {
+            if (Test-Path -LiteralPath $candidate) { $wdi = $candidate; break }
+        }
         if ($wdi) {
             if ($DryRun) {
                 Write-Info ("[dry-run] `"{0}`" --vid 0x057E --pid 0x3000 --name `"Nintendo Switch 2 Display`" --type 0" -f $wdi)
@@ -451,50 +694,8 @@ function Set-WinUsbDriver {
             Write-Warn 'WinUSB binding was not detected after running wdi-simple.exe.'
         }
 
-        Write-Warn 'Falling back to the official signed Zadig utility.'
-        $zadig = $null
-        $usbDir = Join-Path $DriversDir 'usb'
-        if (Test-Path -LiteralPath $usbDir) {
-            $localZadig = Get-ChildItem -LiteralPath $usbDir -Filter 'zadig*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($localZadig) { $zadig = $localZadig.FullName }
-        }
-        if (-not $zadig) {
-            try {
-                $asset = Get-LatestAsset -Repo 'pbatard/libwdi' -Pattern '^zadig-.*\.exe$' -Label 'Zadig'
-                $zadig = Join-Path $workDir 'zadig.exe'
-                Save-File -Url $asset.browser_download_url -Path $zadig
-            } catch {
-                Write-Warn ("Could not download Zadig: {0}" -f $_.Exception.Message)
-                $script:UsbStatus = 'failed'
-                return
-            }
-        }
-        if ($DryRun) {
-            Write-Info ("[dry-run] Would launch Zadig from {0}" -f $zadig)
-            $script:UsbStatus = 'failed'
-            return
-        }
-        Write-SetupLog ''
-        Write-SetupLog 'Zadig will open. In Zadig:' 'Yellow'
-        Write-SetupLog "  1. Choose Options > List All Devices." 'Yellow'
-        Write-SetupLog "  2. Select 'Nintendo Switch 2 Display' (USB ID 057E:3000)." 'Yellow'
-        Write-SetupLog '  3. Set the target driver to WinUSB and click Install Driver / Replace Driver.' 'Yellow'
-        Write-SetupLog '  4. Close Zadig when it finishes.' 'Yellow'
-        Write-SetupLog ''
-        try {
-            Start-Process -FilePath $zadig -Wait | Out-Null
-        } catch {
-            Write-Warn ("Could not launch Zadig: {0}" -f $_.Exception.Message)
-            $script:UsbStatus = 'failed'
-            return
-        }
-        Start-Sleep -Seconds 3
-        if (Test-WinUsbBound) {
-            Write-Ok 'Switch 2 USB interface is now bound to WinUSB.'
-            $script:UsbStatus = 'ready'
-            return
-        }
-        Write-Warn 'Switch 2 USB device is still not bound to WinUSB. Reconnect the cable and rerun setup.bat, or use Wi-Fi (TCP) streaming.'
+        Write-Warn 'Bundled WinUSB driver package (drivers\usb\s2dwinusb.inf) is missing.'
+        Write-Info 'Re-extract the release package. Wi-Fi streaming works without a USB driver.'
         $script:UsbStatus = 'failed'
     } finally {
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue

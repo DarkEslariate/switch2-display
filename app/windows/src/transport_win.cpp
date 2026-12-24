@@ -2,6 +2,8 @@
 #include "protocol.h"
 
 #include <ws2tcpip.h>
+#include <mswsock.h>
+#include <iphlpapi.h>
 #include <setupapi.h>
 #include <usbiodef.h>
 #include <objbase.h>
@@ -9,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <set>
 
 static const GUID kGuidWinUsb = {
     0xDEE824EF, 0x729B, 0x4A0E, { 0x9C, 0x14, 0xB7, 0x11, 0x7D, 0x33, 0xA8, 0x17 }
@@ -245,6 +248,227 @@ bool HostTransport::connectUsb(uint16_t vid, uint16_t pid) {
     return false;
 }
 
+namespace {
+
+struct LocalSubnet {
+    uint32_t ip = 0;       // host byte order
+    uint32_t mask = 0;     // host byte order
+    int prefix = 0;
+};
+
+std::vector<LocalSubnet> collectLocalIPv4Subnets() {
+    std::vector<LocalSubnet> out;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG buf_size = 16384;
+    std::vector<uint8_t> buf(buf_size);
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                    (IP_ADAPTER_ADDRESSES*)buf.data(), &buf_size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(buf_size);
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                  (IP_ADAPTER_ADDRESSES*)buf.data(), &buf_size);
+    }
+    if (rc != NO_ERROR)
+        return out;
+
+    std::set<uint32_t> seen_ips;
+    for (auto* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+            continue;
+        if (a->OperStatus != IfOperStatusUp)
+            continue;
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr)
+                continue;
+            if (u->Address.lpSockaddr->sa_family != AF_INET)
+                continue;
+            auto* sin = (const sockaddr_in*)u->Address.lpSockaddr;
+            uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if ((ip >> 24) == 127 || ip == 0)
+                continue;
+            if (!seen_ips.insert(ip).second)
+                continue;
+            int prefix = (int)u->OnLinkPrefixLength;
+            if (prefix <= 0 || prefix > 32)
+                prefix = 24;
+            uint32_t mask = (prefix == 32) ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - prefix));
+            LocalSubnet sn;
+            sn.ip = ip;
+            sn.mask = mask;
+            sn.prefix = prefix;
+            out.push_back(sn);
+        }
+    }
+
+    // Try the Windows Mobile Hotspot / ICS subnet first if present.
+    std::stable_sort(out.begin(), out.end(), [](const LocalSubnet& a, const LocalSubnet& b) {
+        bool a_hotspot = (a.ip & 0xFFFFFF00u) == 0xC0A88900u; // 192.168.137.x
+        bool b_hotspot = (b.ip & 0xFFFFFF00u) == 0xC0A88900u;
+        return a_hotspot && !b_hotspot;
+    });
+    return out;
+}
+
+void sendDiscoveryDatagrams(SOCKET u, uint16_t port, const std::vector<uint32_t>& targets) {
+    sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    const int len = (int)std::strlen(S2D_DISCOVER_REQ);
+    for (uint32_t addr : targets) {
+        dst.sin_addr.s_addr = htonl(addr);
+        sendto(u, S2D_DISCOVER_REQ, len, 0, (sockaddr*)&dst, sizeof(dst));
+    }
+}
+
+bool waitForDiscoveryReply(SOCKET u, DWORD timeout_ms, std::string& out_ip) {
+    ULONGLONG end = GetTickCount64() + timeout_ms;
+    char buf[128];
+    while (true) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end)
+            return false;
+        WSAPOLLFD pfd = {};
+        pfd.fd = u;
+        pfd.events = POLLRDNORM;
+        int remain = (int)(end - now);
+        int pr = WSAPoll(&pfd, 1, remain > 0 ? remain : 1);
+        if (pr <= 0)
+            continue;
+        for (;;) {
+            sockaddr_in from = {};
+            int from_len = sizeof(from);
+            int n = recvfrom(u, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &from_len);
+            if (n <= 0)
+                break;
+            buf[n] = '\0';
+            if (std::strncmp(buf, S2D_DISCOVER_RSP, std::strlen(S2D_DISCOVER_RSP)) == 0) {
+                char ipbuf[64] = {};
+                if (inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof(ipbuf))) {
+                    out_ip = ipbuf;
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+std::vector<uint32_t> collectUnicastSweepTargets(const std::vector<LocalSubnet>& subnets) {
+    std::vector<uint32_t> targets;
+    std::set<uint32_t> seen;
+    std::set<uint32_t> own_ips;
+    for (const auto& sn : subnets)
+        own_ips.insert(sn.ip);
+
+    for (const auto& sn : subnets) {
+        if (sn.prefix < 23) // avoid blasting huge networks
+            continue;
+        uint32_t network = sn.ip & sn.mask;
+        uint32_t broadcast = network | ~sn.mask;
+        if (broadcast <= network + 1)
+            continue;
+        for (uint32_t h = network + 1; h < broadcast; h++) {
+            if (own_ips.count(h))
+                continue;
+            if (seen.insert(h).second) {
+                targets.push_back(h);
+                if (targets.size() >= 2048)
+                    return targets;
+            }
+        }
+    }
+    return targets;
+}
+
+std::string probeTcpPorts(const std::vector<uint32_t>& hosts, uint16_t port) {
+    struct Probe {
+        SOCKET s;
+        uint32_t ip;
+    };
+    u_long nb = 1;
+    const size_t kBatch = 256;
+    const size_t kMaxHosts = 2048;
+
+    for (size_t start = 0; start < hosts.size() && start < kMaxHosts; start += kBatch) {
+        std::vector<Probe> probes;
+        probes.reserve(kBatch);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        for (size_t i = start; i < hosts.size() && i < start + kBatch && i < kMaxHosts; i++) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET)
+                continue;
+            ioctlsocket(s, FIONBIO, &nb);
+            sa.sin_addr.s_addr = htonl(hosts[i]);
+            int rc = ::connect(s, (sockaddr*)&sa, sizeof(sa));
+            if (rc == 0) {
+                closesocket(s);
+                char ipbuf[64] = {};
+                inet_ntop(AF_INET, &sa.sin_addr, ipbuf, sizeof(ipbuf));
+                for (auto& p : probes)
+                    closesocket(p.s);
+                return std::string(ipbuf);
+            }
+            if (WSAGetLastError() == WSAEWOULDBLOCK)
+                probes.push_back({ s, hosts[i] });
+            else
+                closesocket(s);
+        }
+        if (probes.empty())
+            continue;
+
+        ULONGLONG deadline = GetTickCount64() + 900;
+        while (!probes.empty()) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+                break;
+            std::vector<WSAPOLLFD> pfds(probes.size());
+            for (size_t i = 0; i < probes.size(); i++) {
+                pfds[i].fd = probes[i].s;
+                pfds[i].events = POLLWRNORM;
+                pfds[i].revents = 0;
+            }
+            int pr = WSAPoll(pfds.data(), (ULONG)pfds.size(), (int)(deadline - now));
+            if (pr <= 0)
+                break;
+
+            std::string found;
+            std::vector<Probe> remaining;
+            remaining.reserve(probes.size());
+            for (size_t i = 0; i < probes.size(); i++) {
+                if (pfds[i].revents == 0) {
+                    remaining.push_back(probes[i]);
+                    continue;
+                }
+                int err = 0;
+                int err_len = sizeof(err);
+                getsockopt(probes[i].s, SOL_SOCKET, SO_ERROR, (char*)&err, &err_len);
+                if (err == 0) {
+                    sockaddr_in a = {};
+                    a.sin_family = AF_INET;
+                    a.sin_addr.s_addr = htonl(probes[i].ip);
+                    char ipbuf[64] = {};
+                    if (inet_ntop(AF_INET, &a.sin_addr, ipbuf, sizeof(ipbuf)))
+                        found = ipbuf;
+                }
+                closesocket(probes[i].s);
+            }
+            probes.swap(remaining);
+            if (!found.empty()) {
+                for (auto& p : probes)
+                    closesocket(p.s);
+                return found;
+            }
+        }
+        for (auto& p : probes)
+            closesocket(p.s);
+    }
+    return {};
+}
+
+} // namespace
+
 std::string HostTransport::discoverSwitchIp(uint16_t port) {
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (u == INVALID_SOCKET)
@@ -252,34 +476,58 @@ std::string HostTransport::discoverSwitchIp(uint16_t port) {
 
     BOOL bcast = TRUE;
     setsockopt(u, SOL_SOCKET, SO_BROADCAST, (const char*)&bcast, sizeof(bcast));
-    DWORD rcv_timeout = 350;
-    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_timeout, sizeof(rcv_timeout));
+    // Avoid ICMP port-unreachable turning into WSAECONNRESET on unicast sweeps.
+    BOOL new_behavior = FALSE;
+    DWORD bytes_returned = 0;
+    WSAIoctl(u, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
+             nullptr, 0, &bytes_returned, nullptr, nullptr);
+    u_long nb = 1;
+    ioctlsocket(u, FIONBIO, &nb);
 
-    sockaddr_in dst = {};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(port);
-    dst.sin_addr.s_addr = INADDR_BROADCAST;
+    auto subnets = collectLocalIPv4Subnets();
 
+    // Phase 1: limited broadcast + subnet directed broadcasts. This is enough
+    // for normal LANs and works with most hotspot interfaces.
+    std::vector<uint32_t> bcast_targets;
+    bcast_targets.push_back(0xFFFFFFFFu);
+    for (const auto& sn : subnets) {
+        uint32_t b = (sn.ip & sn.mask) | ~sn.mask;
+        if (b != 0xFFFFFFFFu)
+            bcast_targets.push_back(b);
+    }
+
+    std::string found_ip;
     for (int attempt = 0; attempt < 3; attempt++) {
-        sendto(u, S2D_DISCOVER_REQ, (int)std::strlen(S2D_DISCOVER_REQ), 0,
-               (sockaddr*)&dst, sizeof(dst));
-
-        char buf[64] = {};
-        sockaddr_in from = {};
-        int from_len = sizeof(from);
-        int n = recvfrom(u, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &from_len);
-        if (n > 0) {
-            buf[n] = '\0';
-            if (std::strncmp(buf, S2D_DISCOVER_RSP, std::strlen(S2D_DISCOVER_RSP)) == 0) {
-                char ipbuf[64] = {};
-                inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof(ipbuf));
-                closesocket(u);
-                return std::string(ipbuf);
-            }
+        sendDiscoveryDatagrams(u, port, bcast_targets);
+        if (waitForDiscoveryReply(u, 350, found_ip)) {
+            closesocket(u);
+            return found_ip;
         }
     }
 
+    // Phase 2: unicast UDP discovery sweep over local /24 (or larger) subnets.
+    // Useful when Windows Mobile Hotspot or the access point filters broadcast.
+    auto sweep_targets = collectUnicastSweepTargets(subnets);
+    if (!sweep_targets.empty()) {
+        printStatusOnce("[tcp] Broadcast discovery found no Switch; probing local subnet(s)...");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            sendDiscoveryDatagrams(u, port, sweep_targets);
+            if (waitForDiscoveryReply(u, 600, found_ip)) {
+                closesocket(u);
+                return found_ip;
+            }
+        }
+    }
     closesocket(u);
+
+    // Phase 3: last-resort TCP probe of the Switch listening port on local hosts.
+    if (!sweep_targets.empty()) {
+        printStatusOnce("[tcp] UDP discovery failed; probing TCP port " +
+                        std::to_string((unsigned)port) + " on local subnet(s)...");
+        std::string tcp_ip = probeTcpPorts(sweep_targets, port);
+        if (!tcp_ip.empty())
+            return tcp_ip;
+    }
     return {};
 }
 

@@ -109,28 +109,9 @@ static void setNonBlock(int fd) {
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static void setupSockets(void) {
-    Result rc = socketInitializeDefault();
-    g_tr.status.net_init_rc = rc;
-    if (R_FAILED(rc)) {
-        snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "socket err 0x%x", rc);
+static void createTcpListenerSocket(void) {
+    if (g_tr.tcp_listen_fd >= 0)
         return;
-    }
-
-    Result nrc = nifmInitialize(NifmServiceType_User);
-    if (R_SUCCEEDED(nrc)) {
-        u32 ip = 0;
-        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip != 0) {
-            struct in_addr addr;
-            addr.s_addr = ip;
-            snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "%s", inet_ntoa(addr));
-        } else {
-            snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "0.0.0.0 (no link)");
-        }
-        nifmExit();
-    } else {
-        snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "0.0.0.0");
-    }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd >= 0) {
@@ -151,6 +132,11 @@ static void setupSockets(void) {
             close(lfd);
         }
     }
+}
+
+static void createUdpDiscoverySocket(void) {
+    if (g_tr.udp_disc_fd >= 0)
+        return;
 
     int ufd = socket(AF_INET, SOCK_DGRAM, 0);
     if (ufd >= 0) {
@@ -169,6 +155,71 @@ static void setupSockets(void) {
         } else {
             close(ufd);
         }
+    }
+}
+
+static void refreshNetworkIp(void) {
+    Result nrc = nifmInitialize(NifmServiceType_User);
+    if (R_SUCCEEDED(nrc)) {
+        u32 ip = 0;
+        char ipbuf[32];
+        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip != 0) {
+            struct in_addr addr;
+            addr.s_addr = ip;
+            snprintf(ipbuf, sizeof(ipbuf), "%s", inet_ntoa(addr));
+        } else {
+            snprintf(ipbuf, sizeof(ipbuf), "0.0.0.0 (no link)");
+        }
+        mutexLock(&g_tr.status_lock);
+        if (strcmp(g_tr.status.ip_str, ipbuf) != 0)
+            snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "%s", ipbuf);
+        mutexUnlock(&g_tr.status_lock);
+        nifmExit();
+    }
+}
+
+static void setupSockets(void) {
+    Result rc = socketInitializeDefault();
+    g_tr.status.net_init_rc = rc;
+    if (R_FAILED(rc)) {
+        snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "socket err 0x%x", rc);
+        return;
+    }
+
+    refreshNetworkIp();
+    createTcpListenerSocket();
+    createUdpDiscoverySocket();
+}
+
+// Called periodically from the RX thread so that Wi-Fi/hotspot connections
+// that come up after the app started still get sockets and a fresh IP display.
+static void ensureSocketsAndIp(bool force_ip) {
+    static u64 last_ip_tick = 0;
+    static u64 last_sock_tick = 0;
+    u64 now = armGetSystemTick();
+
+    if (g_tr.tcp_listen_fd < 0 || g_tr.udp_disc_fd < 0) {
+        if (!last_sock_tick || armTicksToNs(now - last_sock_tick) >= 2000000000ULL) {
+            last_sock_tick = now;
+            if (R_FAILED(g_tr.status.net_init_rc)) {
+                Result rc = socketInitializeDefault();
+                mutexLock(&g_tr.status_lock);
+                g_tr.status.net_init_rc = rc;
+                if (R_SUCCEEDED(rc) && g_tr.status.ip_str[0] == 's')
+                    snprintf(g_tr.status.ip_str, sizeof(g_tr.status.ip_str), "0.0.0.0");
+                mutexUnlock(&g_tr.status_lock);
+            }
+            if (R_SUCCEEDED(g_tr.status.net_init_rc)) {
+                createTcpListenerSocket();
+                createUdpDiscoverySocket();
+            }
+        }
+    }
+
+    if (force_ip || !last_ip_tick || armTicksToNs(now - last_ip_tick) >= 3000000000ULL) {
+        last_ip_tick = now;
+        if (R_SUCCEEDED(g_tr.status.net_init_rc))
+            refreshNetworkIp();
     }
 }
 
@@ -853,6 +904,7 @@ static void rxThreadMain(void* arg) {
 
     while (!g_tr.stop_flag) {
         g_tr.disconnect_flag = false;
+        ensureSocketsAndIp(false);
         serviceDiscoveryUdp();
 
         if (g_tr.tcp_listen_fd >= 0) {
