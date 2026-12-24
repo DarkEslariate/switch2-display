@@ -9,7 +9,7 @@ Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or w
 - **H.264 (Media Foundation)** video with Tile-NV12/LZ4 fallback, plus NV12/RGB565 options
 - **Desktop audio loopback** streamed to the Switch 2
 - **One-click, fully silent Windows driver setup** for the virtual extended display and Switch 2 USB device (no Zadig GUI required)
-- **Clean disconnect:** the virtual display is removed from Windows when the session ends or the connection is lost, and physical monitor refresh rates are restored (never reset to ~60 Hz)
+- **Clean disconnect:** the virtual display is removed from Windows when the session ends or the connection is lost, and physical monitor refresh rates are restored (never reset to ~60 Hz). Connecting and disconnecting briefly changes the Windows display topology, so the main monitor may stutter or flash for a moment.
 - **System tray controls** for resolution, audio, driver setup, and exit
 
 ## What's New in v1.1.1
@@ -17,6 +17,7 @@ Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or w
 - **Smoother, quieter connection retries:** the console now prints one stacked `Attempt 1`, `Attempt 2`, ... line every 3 seconds instead of repeating discovery phase messages. Connection scanning runs at below-normal priority, uses only cheap UDP broadcasts on most attempts, and only probes local subnets over TCP occasionally in smaller, paced batches.
 - **Less stutter, screen flashing, and mouse lag while waiting for the Switch 2:** the virtual display's 120 Hz switch is deferred until the Switch actually connects, and subnet probing is much lighter.
 - **Versioning:** the Switch 2 app now shows `Switch 2 Display v1.1.1`, and the NRO metadata / homebrew menu reports version `1.1.1` by InkFell.
+- **Note:** connecting and disconnecting changes the Windows display topology to attach or remove the virtual display, so the main monitor may briefly stutter or flash. Your resolution and refresh rate are restored afterward.
 
 ## What's New in v1.1.0
 
@@ -43,7 +44,7 @@ Turn a Nintendo Switch 2 running **kaiHEN** + **ounce-hbmenu** into a wired or w
    - Trusts the bundled Switch 2 WinUSB signing certificate and installs the bundled `drivers/usb/s2dwinusb.inf` package silently when the Switch 2 (`057E:3000`) is connected — no Zadig GUI is opened
    - Skips the USB step when the Switch 2 is not connected; Wi-Fi streaming works without any USB driver. Connect the Switch 2, launch the NRO, and run `setup.bat` again to finish USB setup later.
 
-Once setup is complete, `Switch2Display.exe` starts streaming the secondary display automatically. While streaming it keeps exactly one virtual display attached; when the session ends, the connection is lost, or you choose **Exit**, the virtual display is detached from the Windows desktop and physical monitor modes/refresh rates are restored. The next launch re-attaches it automatically. A tray icon lets you change **Resolution** (1080p 120Hz, 1080p 60Hz, 720p 120Hz), toggle **Audio loopback**, run **One-Click Driver Setup...**, or **Exit**.
+Once setup is complete, `Switch2Display.exe` starts streaming the secondary display automatically. While streaming it keeps exactly one virtual display attached; when the session ends, the connection is lost, or you choose **Exit**, the virtual display is detached from the Windows desktop and physical monitor modes/refresh rates are restored. The next launch re-attaches it automatically. Connecting and disconnecting briefly reconfigures the Windows display topology, so the main monitor may stutter or flash for a moment while the virtual display is attached or detached. A tray icon lets you change **Resolution** (1080p 120Hz, 1080p 60Hz, 720p 120Hz), toggle **Audio loopback**, run **One-Click Driver Setup...**, or **Exit**.
 
 ### Wi-Fi / Mobile Hotspot
 
@@ -96,6 +97,7 @@ Setup logs to `%TEMP%\Switch2Display-setup.log`.
 - If Windows reports a missing `VCRUNTIME140.dll` while installing the virtual display driver, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
 - For USB streaming, if setup reports that the Switch 2 is not yet bound to WinUSB, unplug and reconnect the USB-C cable while `switch2-display.nro` is running, then run `setup.bat` again. Wi-Fi/TCP streaming needs no drivers at all.
 - The host never changes a physical monitor's refresh rate to 60 Hz. It only requests 120 Hz on the MttVDD virtual display and restores every physical display's saved mode after topology or virtual-display changes and on exit.
+- **Brief display stutter/flash on connect and disconnect:** attaching or detaching the virtual display and switching display topology can cause brief stuttering or flashing on the main monitor for a moment. This is normal Windows display reconfiguration behavior; the physical monitor's mode and refresh rate are restored afterward.
 
 ## Building from Source
 
