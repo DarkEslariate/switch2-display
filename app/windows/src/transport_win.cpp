@@ -1,5 +1,6 @@
 #include "transport_win.hpp"
 #include "protocol.h"
+#include "logger.hpp"
 
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -13,20 +14,18 @@
 #include <cstring>
 #include <set>
 
+// Project-unique WinUSB device interface GUID (must match DeviceGUID in
+// drivers/usb/s2dwinusb.inf). Never use {dee824ef-...} here: that is
+// Microsoft's WinRT Windows.Devices.Usb interface GUID, and registering it
+// makes Windows apply WinRT USB device policy at WinUSB start, which fails
+// with STATUS_DEVICE_CONFIGURATION_ERROR for this device.
 static const GUID kGuidWinUsb = {
-    0xDEE824EF, 0x729B, 0x4A0E, { 0x9C, 0x14, 0xB7, 0x11, 0x7D, 0x33, 0xA8, 0x17 }
+    0x645E1B5F, 0x7C78, 0x4B8D, { 0xBC, 0x01, 0xBC, 0xBB, 0xE4, 0xB6, 0x29, 0x43 }
 };
 
 static std::string toUpper(std::string s) {
     for (char& c : s) c = (char)std::toupper((unsigned char)c);
     return s;
-}
-
-static bool parseGuidStr(const char* s, GUID* out) {
-    if (!s || !s[0]) return false;
-    wchar_t wbuf[64] = {};
-    MultiByteToWideChar(CP_ACP, 0, s, -1, wbuf, 64);
-    return SUCCEEDED(CLSIDFromString(wbuf, out));
 }
 
 static bool multiSzContains(const char* buf, DWORD len, const char* needle_upper) {
@@ -75,77 +74,76 @@ static std::string queryInterfacePathForDevInst(const GUID& intf_guid, DWORD tar
 static std::vector<std::string> findWinUsbPathsForVidPid(uint16_t vid, uint16_t pid, bool verbose) {
     char target[32];
     std::snprintf(target, sizeof(target), "VID_%04X&PID_%04X", (unsigned)vid, (unsigned)pid);
+    std::string target_upper = toUpper(target);
 
     std::vector<std::string> candidates;
+    auto add_if_match = [&](const GUID& guid) {
+        HDEVINFO if_devs = SetupDiGetClassDevsA(&guid, nullptr, nullptr,
+                                                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (if_devs == INVALID_HANDLE_VALUE)
+            return;
+        SP_DEVICE_INTERFACE_DATA if_data = {};
+        if_data.cbSize = sizeof(if_data);
+        for (DWORD j = 0; SetupDiEnumDeviceInterfaces(if_devs, nullptr, &guid, j, &if_data); j++) {
+            DWORD req_sz = 0;
+            SP_DEVINFO_DATA dev_data = {};
+            dev_data.cbSize = sizeof(dev_data);
+            SetupDiGetDeviceInterfaceDetailA(if_devs, &if_data, nullptr, 0, &req_sz, &dev_data);
+            if (req_sz == 0) continue;
+
+            std::vector<uint8_t> detail_buf(req_sz);
+            auto* detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_A*)detail_buf.data();
+            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+            if (SetupDiGetDeviceInterfaceDetailA(if_devs, &if_data, detail, req_sz, nullptr, &dev_data)) {
+                std::string path = detail->DevicePath;
+                std::string path_upper = toUpper(path);
+                if (path_upper.find(target_upper) != std::string::npos) {
+                    if (std::find(candidates.begin(), candidates.end(), path) == candidates.end())
+                        candidates.push_back(path);
+                }
+            }
+        }
+        SetupDiDestroyDeviceInfoList(if_devs);
+    };
+
+    add_if_match(kGuidWinUsb);
+    add_if_match(GUID_DEVINTERFACE_USB_DEVICE);
+
     HDEVINFO devs = SetupDiGetClassDevsA(nullptr, "USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-    if (devs == INVALID_HANDLE_VALUE)
-        return candidates;
-
-    SP_DEVINFO_DATA devinfo = {};
-    devinfo.cbSize = sizeof(devinfo);
-
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(devs, i, &devinfo); i++) {
-        char hwid[1024] = {};
-        DWORD hwid_len = 0;
-        if (!SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_HARDWAREID, nullptr,
-                                               (PBYTE)hwid, sizeof(hwid) - 2, &hwid_len)) {
-            continue;
-        }
-        if (!multiSzContains(hwid, hwid_len, target))
-            continue;
-
-        char svc[128] = {};
-        SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_SERVICE, nullptr,
-                                          (PBYTE)svc, sizeof(svc) - 1, nullptr);
-        if (verbose) {
-            char desc[256] = {};
-            SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_DEVICEDESC, nullptr,
-                                              (PBYTE)desc, sizeof(desc) - 1, nullptr);
-            std::printf("  USB device: %s | HWID=%s | driver=%s\n",
-                        desc[0] ? desc : "Switch USB", hwid, svc[0] ? svc : "(none)");
-        }
-
-        HKEY hkey = SetupDiOpenDevRegKey(devs, &devinfo, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
-        if (hkey != INVALID_HANDLE_VALUE) {
-            char guid_buf[512] = {};
-            DWORD guid_len = sizeof(guid_buf) - 2;
-            DWORD reg_type = 0;
-            if (RegQueryValueExA(hkey, "DeviceInterfaceGUIDs", nullptr, &reg_type,
-                                 (LPBYTE)guid_buf, &guid_len) == ERROR_SUCCESS) {
-                size_t pos = 0;
-                while (pos < guid_len && guid_buf[pos] != '\0') {
-                    GUID g = {};
-                    if (parseGuidStr(&guid_buf[pos], &g)) {
-                        std::string p = queryInterfacePathForDevInst(g, devinfo.DevInst);
-                        if (!p.empty()) candidates.push_back(p);
-                    }
-                    pos += std::strlen(&guid_buf[pos]) + 1;
-                }
+    if (devs != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA devinfo = {};
+        devinfo.cbSize = sizeof(devinfo);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(devs, i, &devinfo); i++) {
+            char hwid[1024] = {};
+            DWORD hwid_len = 0;
+            if (!SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_HARDWAREID, nullptr,
+                                                   (PBYTE)hwid, sizeof(hwid) - 2, &hwid_len)) {
+                continue;
             }
-            guid_len = sizeof(guid_buf) - 2;
-            if (RegQueryValueExA(hkey, "DeviceInterfaceGUID", nullptr, &reg_type,
-                                 (LPBYTE)guid_buf, &guid_len) == ERROR_SUCCESS) {
-                GUID g = {};
-                if (parseGuidStr(guid_buf, &g)) {
-                    std::string p = queryInterfacePathForDevInst(g, devinfo.DevInst);
-                    if (!p.empty()) candidates.push_back(p);
-                }
+            if (!multiSzContains(hwid, hwid_len, target))
+                continue;
+
+            if (verbose) {
+                char desc[256] = {};
+                SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_DEVICEDESC, nullptr,
+                                                  (PBYTE)desc, sizeof(desc) - 1, nullptr);
+                char svc[128] = {};
+                SetupDiGetDeviceRegistryPropertyA(devs, &devinfo, SPDRP_SERVICE, nullptr,
+                                                  (PBYTE)svc, sizeof(svc) - 1, nullptr);
+                std::printf("  USB device: %s | HWID=%s | driver=%s\n",
+                            desc[0] ? desc : "Switch USB", hwid, svc[0] ? svc : "(none)");
             }
-            RegCloseKey(hkey);
-        }
 
-        {
-            std::string p = queryInterfacePathForDevInst(kGuidWinUsb, devinfo.DevInst);
-            if (!p.empty()) candidates.push_back(p);
+            std::string p1 = queryInterfacePathForDevInst(kGuidWinUsb, devinfo.DevInst);
+            if (!p1.empty() && std::find(candidates.begin(), candidates.end(), p1) == candidates.end())
+                candidates.push_back(p1);
+            std::string p2 = queryInterfacePathForDevInst(GUID_DEVINTERFACE_USB_DEVICE, devinfo.DevInst);
+            if (!p2.empty() && std::find(candidates.begin(), candidates.end(), p2) == candidates.end())
+                candidates.push_back(p2);
         }
-
-        {
-            std::string p = queryInterfacePathForDevInst(GUID_DEVINTERFACE_USB_DEVICE, devinfo.DevInst);
-            if (!p.empty()) candidates.push_back(p);
-        }
+        SetupDiDestroyDeviceInfoList(devs);
     }
 
-    SetupDiDestroyDeviceInfoList(devs);
     return candidates;
 }
 
@@ -175,21 +173,54 @@ HostTransport::~HostTransport() {
 
 bool HostTransport::connectUsb(uint16_t vid, uint16_t pid) {
     auto paths = findWinUsbPathsForVidPid(vid, pid, false);
+
+    // Throttled diagnostics so a failing cable/setup is visible in the console
+    // without spamming the retry loop (first attempt, then every 10th).
+    static int s_usb_attempt = 0;
+    ++s_usb_attempt;
+    const bool diag = (s_usb_attempt == 1) || (s_usb_attempt % 10 == 0);
+
+    if (paths.empty()) {
+        if (diag) {
+            s2d::log("USB: no WinUSB interface for %04X:%04X (attempt %d); "
+                     "is switch2-display.nro running with the USB cable connected?",
+                     (unsigned)vid, (unsigned)pid, s_usb_attempt);
+        }
+        return false;
+    }
+    if (diag) {
+        s2d::log("USB: %zu candidate interface(s) for %04X:%04X",
+                 paths.size(), (unsigned)vid, (unsigned)pid);
+    }
+
     for (const auto& path : paths) {
         HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        if (h == INVALID_HANDLE_VALUE) {
+            if (diag) {
+                s2d::log("USB: CreateFile failed err=%lu for %s",
+                         GetLastError(), path.c_str());
+            }
             continue;
+        }
 
         WINUSB_INTERFACE_HANDLE wu = nullptr;
         if (!WinUsb_Initialize(h, &wu)) {
+            if (diag) {
+                s2d::log("USB: WinUsb_Initialize failed err=%lu for %s",
+                         GetLastError(), path.c_str());
+            }
             CloseHandle(h);
             continue;
         }
 
         USB_INTERFACE_DESCRIPTOR idesc = {};
         if (!WinUsb_QueryInterfaceSettings(wu, 0, &idesc)) {
+            if (diag) {
+                s2d::log("USB: QueryInterfaceSettings failed err=%lu for %s",
+                         GetLastError(), path.c_str());
+            }
             WinUsb_Free(wu);
             CloseHandle(h);
             continue;
@@ -208,6 +239,10 @@ bool HostTransport::connectUsb(uint16_t vid, uint16_t pid) {
         }
 
         if (out_ep == 0) {
+            if (diag) {
+                s2d::log("USB: interface 0 of %04X:%04X has no bulk OUT endpoint",
+                         (unsigned)vid, (unsigned)pid);
+            }
             WinUsb_Free(wu);
             CloseHandle(h);
             continue;
@@ -222,6 +257,11 @@ bool HostTransport::connectUsb(uint16_t vid, uint16_t pid) {
         if (in_ep != 0) {
             WinUsb_SetPipePolicy(wu, in_ep, AUTO_CLEAR_STALL, sizeof(auto_stall), &auto_stall);
         }
+        // Clear any halt/stall state a previously crashed session may have
+        // left on the device endpoints so this connection starts clean.
+        WinUsb_ResetPipe(wu, out_ep);
+        if (in_ep != 0)
+            WinUsb_ResetPipe(wu, in_ep);
 
         usb_dev_ = h;
         winusb_ = wu;
@@ -231,7 +271,16 @@ bool HostTransport::connectUsb(uint16_t vid, uint16_t pid) {
         char desc[64];
         std::snprintf(desc, sizeof(desc), "USB WinUSB (%04X:%04X)", (unsigned)vid, (unsigned)pid);
         peer_desc_ = desc;
+        if (diag) {
+            s2d::log("USB: connected via WinUSB, OUT pipe 0x%02X, IN pipe 0x%02X",
+                     (unsigned)out_ep, (unsigned)in_ep);
+        }
         return true;
+    }
+
+    if (diag) {
+        s2d::log("USB: no usable WinUSB interface among %zu candidate(s) for %04X:%04X",
+                 paths.size(), (unsigned)vid, (unsigned)pid);
     }
     return false;
 }
@@ -552,6 +601,7 @@ bool HostTransport::connectTcp(const std::string& host_in, uint16_t port) {
     }
 
     sock_ = s;
+    tcp_rx_buf_.clear();
     active_ = ActiveTransport::Tcp;
     peer_desc_ = "TCP " + target_ip + ":" + std::to_string(port);
     return true;
@@ -564,6 +614,13 @@ bool HostTransport::connect(TransportMode mode, const std::string& tcp_host, uin
     if (mode == TransportMode::Auto || mode == TransportMode::UsbOnly) {
         if (connectUsb(usb_vid, usb_pid)) {
             bool ok = sendPacket(S2D_PKT_HELLO, S2D_FMT_NONE, 0, 0, 0, nullptr, 0);
+            if (!ok) {
+                // The device opened but would not accept data: the Switch
+                // side is usually mid re-arm after a previous session; retry
+                // after the short backoff in the caller's loop.
+                s2d::log("USB: HELLO write failed err=%lu (Switch not accepting data yet)",
+                         GetLastError());
+            }
             return ok;
         }
         if (mode == TransportMode::UsbOnly)
@@ -605,6 +662,7 @@ void HostTransport::disconnect(bool send_bye) {
         closesocket(sock_);
         sock_ = INVALID_SOCKET;
     }
+    tcp_rx_buf_.clear();
     active_ = ActiveTransport::None;
     peer_desc_.clear();
 }
@@ -635,6 +693,7 @@ static bool writeAllUsb(WINUSB_INTERFACE_HANDLE wu, UCHAR pipe, const uint8_t* d
 
 bool HostTransport::sendPacket(uint16_t type, uint16_t format, uint16_t width, uint16_t height,
                                uint32_t seq, const void* payload, uint32_t payload_size) {
+    std::lock_guard<std::mutex> lock(send_mutex_);
     S2dPacketHeader hdr = {};
     hdr.magic = S2D_MAGIC;
     hdr.version = S2D_VERSION;
@@ -669,54 +728,99 @@ bool HostTransport::sendPacket(uint16_t type, uint16_t format, uint16_t width, u
     return false;
 }
 
-bool HostTransport::pollControl(bool& out_disconnect, bool& out_has_ack, S2dAckPayload& out_ack) {
+bool HostTransport::pollControl(bool& out_disconnect, bool& out_has_ack, S2dAckPayload& out_ack,
+                                std::vector<S2dInputPayload>& out_inputs) {
     out_disconnect = false;
     out_has_ack = false;
+    out_inputs.clear();
+
+    auto handle_packet = [&](const S2dPacketHeader& hdr, const uint8_t* payload) -> bool {
+        if (hdr.type == S2D_PKT_DISCONNECT) {
+            out_disconnect = true;
+            return true;
+        }
+        if (hdr.type == S2D_PKT_ACK && hdr.payload_size == sizeof(S2dAckPayload)) {
+            std::memcpy(&out_ack, payload, sizeof(out_ack));
+            out_has_ack = true;
+            return true;
+        }
+        if (hdr.type == S2D_PKT_INPUT && hdr.payload_size == sizeof(S2dInputPayload)) {
+            S2dInputPayload input = {};
+            std::memcpy(&input, payload, sizeof(input));
+            out_inputs.push_back(input);
+            return true;
+        }
+        return false;
+    };
 
     if (active_ == ActiveTransport::Tcp) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock_, &rfds);
-        timeval tv = { 0, 0 };
-        int r = select(0, &rfds, nullptr, nullptr, &tv);
-        if (r > 0) {
-            S2dPacketHeader hdr = {};
-            int n = recv(sock_, (char*)&hdr, sizeof(hdr), MSG_WAITALL);
+        for (;;) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sock_, &rfds);
+            timeval tv = { 0, 0 };
+            int r = select(0, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0)
+                break;
+            uint8_t tmp[2048];
+            int n = recv(sock_, (char*)tmp, sizeof(tmp), 0);
             if (n <= 0) {
+                tcp_rx_buf_.clear();
                 out_disconnect = true;
                 return true;
             }
-            if (n == (int)sizeof(hdr) && hdr.magic == S2D_MAGIC) {
-                if (hdr.type == S2D_PKT_DISCONNECT) {
-                    out_disconnect = true;
-                    return true;
-                }
-                if (hdr.type == S2D_PKT_ACK && hdr.payload_size == sizeof(S2dAckPayload)) {
-                    if (recv(sock_, (char*)&out_ack, sizeof(out_ack), MSG_WAITALL) == (int)sizeof(out_ack))
-                        out_has_ack = true;
-                    return true;
-                }
+            tcp_rx_buf_.insert(tcp_rx_buf_.end(), tmp, tmp + n);
+            if (tcp_rx_buf_.size() > 256u * 1024u) {
+                tcp_rx_buf_.clear();
+                out_disconnect = true;
+                return true;
             }
         }
-    } else if (active_ == ActiveTransport::Usb && pipe_in_ != 0 && winusb_) {
-        auto parse_ctrl = [&](const uint8_t* buf, ULONG xfer) -> bool {
-            if (xfer < sizeof(S2dPacketHeader))
-                return false;
+
+        size_t off = 0;
+        while (tcp_rx_buf_.size() - off >= sizeof(S2dPacketHeader)) {
             S2dPacketHeader hdr = {};
-            std::memcpy(&hdr, buf, sizeof(hdr));
-            if (hdr.magic != S2D_MAGIC)
-                return false;
-            if (hdr.type == S2D_PKT_DISCONNECT) {
+            std::memcpy(&hdr, tcp_rx_buf_.data() + off, sizeof(hdr));
+            if (hdr.magic != S2D_MAGIC || hdr.version != S2D_VERSION ||
+                hdr.payload_size > 64u * 1024u) {
+                tcp_rx_buf_.clear();
                 out_disconnect = true;
                 return true;
             }
-            if (hdr.type == S2D_PKT_ACK && hdr.payload_size == sizeof(S2dAckPayload) &&
-                xfer >= sizeof(hdr) + sizeof(S2dAckPayload)) {
-                std::memcpy(&out_ack, buf + sizeof(hdr), sizeof(out_ack));
-                out_has_ack = true;
+            size_t total = sizeof(hdr) + (size_t)hdr.payload_size;
+            if (tcp_rx_buf_.size() - off < total)
+                break;
+            const uint8_t* payload = tcp_rx_buf_.data() + off + sizeof(hdr);
+            handle_packet(hdr, payload);
+            off += total;
+            if (out_disconnect) {
+                tcp_rx_buf_.clear();
                 return true;
             }
-            return false;
+        }
+        if (off > 0)
+            tcp_rx_buf_.erase(tcp_rx_buf_.begin(), tcp_rx_buf_.begin() + (std::ptrdiff_t)off);
+        return out_disconnect || out_has_ack || !out_inputs.empty();
+    } else if (active_ == ActiveTransport::Usb && pipe_in_ != 0 && winusb_) {
+        auto parse_ctrl = [&](const uint8_t* buf, ULONG xfer) -> bool {
+            bool handled = false;
+            size_t off = 0;
+            while (off + sizeof(S2dPacketHeader) <= (size_t)xfer) {
+                S2dPacketHeader hdr = {};
+                std::memcpy(&hdr, buf + off, sizeof(hdr));
+                if (hdr.magic != S2D_MAGIC || hdr.version != S2D_VERSION)
+                    break;
+                size_t total = sizeof(hdr) + (size_t)hdr.payload_size;
+                if (total > (size_t)xfer - off)
+                    break;
+                const uint8_t* payload = buf + off + sizeof(hdr);
+                if (handle_packet(hdr, payload))
+                    handled = true;
+                off += total;
+                if (out_disconnect)
+                    return true;
+            }
+            return handled;
         };
 
         if (!ctrl_ov_.hEvent) {
@@ -725,32 +829,46 @@ bool HostTransport::pollControl(bool& out_disconnect, bool& out_has_ack, S2dAckP
                 return false;
         }
 
-        if (!ctrl_pending_) {
-            ResetEvent(ctrl_ov_.hEvent);
-            ctrl_ov_.Internal = 0;
-            ctrl_ov_.InternalHigh = 0;
-            ctrl_ov_.Offset = 0;
-            ctrl_ov_.OffsetHigh = 0;
-            std::memset(ctrl_buf_, 0, sizeof(ctrl_buf_));
+        // Keep an IN read posted at all times so the Switch's bulk writes
+        // complete immediately instead of waiting for the next poll.
+        bool handled = false;
+        for (int iter = 0; iter < 8; iter++) {
+            if (!ctrl_pending_) {
+                ResetEvent(ctrl_ov_.hEvent);
+                ctrl_ov_.Internal = 0;
+                ctrl_ov_.InternalHigh = 0;
+                ctrl_ov_.Offset = 0;
+                ctrl_ov_.OffsetHigh = 0;
+                std::memset(ctrl_buf_, 0, sizeof(ctrl_buf_));
+                ULONG xfer = 0;
+                BOOL ok = WinUsb_ReadPipe(winusb_, pipe_in_, ctrl_buf_,
+                                          (ULONG)sizeof(ctrl_buf_), &xfer, &ctrl_ov_);
+                if (ok) {
+                    if (parse_ctrl(ctrl_buf_, xfer))
+                        handled = true;
+                    if (out_disconnect)
+                        return true;
+                    continue;
+                }
+                if (GetLastError() == ERROR_IO_PENDING)
+                    ctrl_pending_ = true;
+                break;
+            }
+
+            if (WaitForSingleObject(ctrl_ov_.hEvent, 0) != WAIT_OBJECT_0)
+                break;
+
             ULONG xfer = 0;
-            BOOL ok = WinUsb_ReadPipe(winusb_, pipe_in_, ctrl_buf_,
-                                      (ULONG)sizeof(ctrl_buf_), &xfer, &ctrl_ov_);
-            if (ok)
-                return parse_ctrl(ctrl_buf_, xfer);
-            if (GetLastError() == ERROR_IO_PENDING)
-                ctrl_pending_ = true;
-            return false;
+            BOOL ok = WinUsb_GetOverlappedResult(winusb_, &ctrl_ov_, &xfer, FALSE);
+            ctrl_pending_ = false;
+            if (ok) {
+                if (parse_ctrl(ctrl_buf_, xfer))
+                    handled = true;
+                if (out_disconnect)
+                    return true;
+            }
         }
-
-        if (WaitForSingleObject(ctrl_ov_.hEvent, 0) != WAIT_OBJECT_0)
-            return false;
-
-        ULONG xfer = 0;
-        BOOL ok = WinUsb_GetOverlappedResult(winusb_, &ctrl_ov_, &xfer, FALSE);
-        ctrl_pending_ = false;
-        if (!ok)
-            return false;
-        return parse_ctrl(ctrl_buf_, xfer);
+        return handled;
     }
     return false;
 }

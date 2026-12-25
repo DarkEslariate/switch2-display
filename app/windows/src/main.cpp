@@ -4,6 +4,8 @@
 #include "audio_capture.hpp"
 #include "setup_win.hpp"
 #include "display_win.hpp"
+#include "input_win.hpp"
+#include "logger.hpp"
 #include "resource.h"
 #include "protocol.h"
 #include "lz4_tiny.h"
@@ -187,6 +189,8 @@ static void printUsage(const char* exe) {
         "  --gdi                        Force GDI BitBlt capture instead of DXGI\n"
         "  --audio-device <name>        Loopback capture render device (substring match, default device if omitted)\n"
         "  --no-audio                   Disable audio loopback streaming\n"
+        "  --no-input                   Disable Switch 2 touch/controller/mouse passthrough\n"
+        "  --pad <ds4|x360>             Virtual gamepad type (default: ds4, with gyro; x360 for XInput-only games)\n"
         "  --setup                      Install/repair the Virtual Display Driver and WinUSB binding\n"
         "  --no-setup-prompt            Skip the first-run setup prompt when no extended display exists\n"
         "  --help                       Show this help\n",
@@ -274,8 +278,8 @@ static void runSetupFromTray() {
         } else if ((int)rc == 0) {
             MessageBoxA(nullptr,
                 "One-click setup finished.\n\n"
-                "Virtual Display Driver and Windows Extend mode are ready. If a Switch 2 was connected, "
-                "its USB interface was also prepared for WinUSB.\n\n"
+                "Virtual Display Driver, Windows Extend mode, and the ViGEmBus virtual gamepad driver are ready. "
+                "If a Switch 2 was connected, its USB interface was also prepared for WinUSB.\n\n"
                 "If an extended display was just added, restart Switch2Display so it can capture it.",
                 "Switch 2 Display - Setup", MB_OK | MB_ICONINFORMATION);
         } else if ((int)rc == 2) {
@@ -417,14 +421,31 @@ static bool promptFirstTimeSetup() {
     const int rc = MessageBoxA(nullptr,
         "Switch 2 Display streams a second desktop to your Switch 2 as an extended monitor.\n\n"
         "No extended display was found. Run the one-click setup now?\n\n"
-        "Setup installs the Virtual Display Driver, enables Windows Extend mode, and sets up "
-        "the Switch 2 USB driver if a Switch 2 is connected. Administrator permission will be requested.",
+        "Setup installs the Virtual Display Driver, enables Windows Extend mode, installs the ViGEmBus "
+        "virtual gamepad driver for touch/controller/mouse passthrough, and sets up the Switch 2 USB driver "
+        "if a Switch 2 is connected. Administrator permission will be requested.",
         "Switch 2 Display - First-Time Setup",
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
     return rc == IDYES;
 }
 
+static void enableDpiAwareness() {
+    using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    if (user32) {
+        auto fn = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+        if (fn) {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            if (fn((HANDLE)(INT_PTR)-4))
+                return;
+        }
+    }
+    SetProcessDPIAware();
+}
+
 int main(int argc, char** argv) {
+    enableDpiAwareness();
     SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
     timeBeginPeriod(1);
 
@@ -445,6 +466,8 @@ int main(int argc, char** argv) {
     bool force_gdi = false;
     std::string audio_device;
     bool audio_enabled = true;
+    bool input_enabled = true;
+    PadKind pad_kind = PadKind::DualShock4;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -491,6 +514,13 @@ int main(int argc, char** argv) {
             audio_device = argv[++i];
         } else if (a == "--no-audio") {
             audio_enabled = false;
+        } else if (a == "--no-input") {
+            input_enabled = false;
+        } else if (a == "--pad" && i + 1 < argc) {
+            std::string p = argv[++i];
+            if (p == "x360") pad_kind = PadKind::Xbox360;
+            else if (p == "ds4") pad_kind = PadKind::DualShock4;
+            else std::printf("[input] Unknown --pad value '%s' (use ds4 or x360), using ds4.\n", p.c_str());
         } else if (a == "--setup") {
             setup_mode = true;
         } else if (a == "--elevated") {
@@ -712,6 +742,8 @@ int main(int argc, char** argv) {
     HostTransport transport;
     const std::string mode_str = (mode == TransportMode::UsbOnly) ? "usb" :
                                  (mode == TransportMode::TcpOnly) ? "tcp" : "auto";
+    s2d::log("[host] Switch 2 Display v%s connecting (mode=%s, log: %s)",
+             S2D_APP_VERSION, mode_str.c_str(), s2d::logFilePath());
     std::printf("Connecting to Switch 2 (mode=%s)...\n", mode_str.c_str());
     std::fflush(stdout);
 
@@ -724,6 +756,8 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         if (transport.connect(mode, tcp_host, port, S2D_USB_VID, S2D_USB_PID))
             break;
+        if (attempt % 10 == 0)
+            s2d::log("[host] still not connected after %d attempt(s)", attempt);
         // Wait 3 seconds between attempts (interruptible by Ctrl+C / Exit).
         for (int i = 0; i < 30 && !g_stop.load(); i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -743,6 +777,34 @@ int main(int argc, char** argv) {
 
     std::printf("Connected via %s! Streaming (Ctrl+C or Switch hotkey to stop)...\n",
                 transport.peerDescription().c_str());
+    s2d::log("[host] connected via %s after %d attempt(s)",
+             transport.peerDescription().c_str(), attempt);
+
+    InputInjector input;
+    if (input_enabled) {
+        input.init(target_mon.rect, true, pad_kind);
+        const char* pad_desc = (pad_kind == PadKind::Xbox360) ? "Xbox 360" : "DualShock 4 (gyro)";
+        std::printf("[input] Touch -> mouse on monitor [%d]; controller -> virtual %s (%s); Joy-Con 2 mouse sensor supported\n",
+                    target_mon.index, pad_desc,
+                    input.gamepadActive() ? "ready" : "ViGEmBus unavailable");
+        s2d::log("[input] touch/mouse monitor [%d], virtual %s %s",
+                 target_mon.index, pad_desc,
+                 input.gamepadActive() ? "ready (ViGEmBus)" : "UNAVAILABLE (ViGEmBus missing; install via setup)");
+        if (input.gamepadActive()) {
+            // Forward rumble from the virtual controller to the Switch.
+            input.setRumbleCallback([&transport](uint8_t large, uint8_t small) {
+                S2dRumblePayload rp = {};
+                rp.low_amp = large;
+                rp.low_freq = 90;
+                rp.high_amp = small;
+                rp.high_freq = 320;
+                transport.sendPacket(S2D_PKT_RUMBLE, S2D_FMT_NONE, 0, 0, 0,
+                                     &rp, sizeof(rp));
+            });
+            std::printf("[input] Rumble feedback -> Switch controllers enabled; Joy-Con 2 mouse mode enabled\n");
+        }
+        std::fflush(stdout);
+    }
 
     // Only change the refresh rate of our virtual display, and only once the
     // Switch is actually connected, so the desktop is not reconfigured/flashing
@@ -1120,19 +1182,46 @@ int main(int argc, char** argv) {
     auto stats_t0 = std::chrono::steady_clock::now();
     auto last_send_tp = stats_t0;
 
+    std::vector<S2dInputPayload> input_states;
+    // Input pipeline statistics for the log file (diagnosing passthrough).
+    uint64_t in_pkts = 0, in_touch = 0, in_mouse = 0, in_btns = 0;
+    auto in_stats_t0 = std::chrono::steady_clock::now();
     while (!g_stop.load() && !conn_lost) {
         bool remote_disc = false;
         bool has_ack = false;
         S2dAckPayload ack = {};
-        if (transport.pollControl(remote_disc, has_ack, ack)) {
+        if (transport.pollControl(remote_disc, has_ack, ack, input_states)) {
             if (remote_disc) {
                 std::printf("\nSwitch 2 requested disconnect.\n");
                 break;
+            }
+            for (const auto& input_state : input_states) {
+                in_pkts++;
+                if (input_state.touch_count > 0)
+                    in_touch++;
+                if (input_state.mouse_flags & S2D_MOUSEF_ACTIVE) {
+                    in_mouse++;
+                }
+                if (input_state.buttons != 0 || input_state.lx || input_state.ly ||
+                    input_state.rx || input_state.ry || input_state.lt || input_state.rt)
+                    in_btns++;
+                input.update(input_state);
             }
             if (has_ack && ack.status != S2D_ACK_OK && active_codec.load() == StreamCodec::H264) {
                 std::printf("\n[h264] Switch 2 VideoDecoder unavailable (0x%x); switching to Tile-NV12+LZ4\n",
                             (unsigned)ack.result_code);
                 active_codec.store(StreamCodec::TileNv12);
+            }
+        }
+
+        {
+            auto in_now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(in_now - in_stats_t0).count() >= 5000) {
+                s2d::log("[input] 5s stats: packets=%llu touch=%llu joycon-mouse=%llu buttons/sticks=%llu",
+                         (unsigned long long)in_pkts, (unsigned long long)in_touch,
+                         (unsigned long long)in_mouse, (unsigned long long)in_btns);
+                in_pkts = in_touch = in_mouse = in_btns = 0;
+                in_stats_t0 = in_now;
             }
         }
 
@@ -1238,6 +1327,7 @@ int main(int argc, char** argv) {
     }
 
     g_stop.store(true);
+    input.shutdown();
     audio.stop();
     g_tray_audio = nullptr;
     {

@@ -1,9 +1,18 @@
-; Switch 2 Display - WinUSB driver package for Nintendo Switch 2 (057E:3000)
+; s2dwinusb.inf - WinUSB driver package for Nintendo Switch 2 (057E:3000)
+; Switch 2 Display
+;
+; The INF structure follows the libwdi-generated WinUSB template, which is
+; proven to start this device on current Windows 11 builds (the minimal
+; "Include/Needs winusb.inf" variant fails at device start with
+; STATUS_DEVICE_CONFIGURATION_ERROR). See setup.ps1 for the silent install.
+;
+; Derived from libwdi: Copyright (c) 2010-2023 Pete Batard <pete@akeo.ie> (GNU LGPL)
+
 [Strings]
 ProviderName = "Switch2Display"
 DeviceName   = "Nintendo Switch 2 Display"
-SvcDesc      = "WinUSB generic driver for Nintendo Switch 2 Display"
-DeviceGUID   = "{dee824ef-729b-4a0e-9c14-b7117d33a817}"
+DeviceID     = "VID_057E&PID_3000"
+DeviceGUID   = "{645e1b5f-7c78-4b8d-bc01-bcbbe4b62943}"
 
 [Version]
 Signature   = "$Windows NT$"
@@ -11,30 +20,47 @@ Class       = "USBDevice"
 ClassGuid   = {88bae032-5a81-49f0-bc3d-a4ff138216d6}
 Provider    = %ProviderName%
 CatalogFile = s2dwinusb.cat
-DriverVer   = 12/24/2026,1.0.0.0
-PnpLockdown = 1
+DriverVer   = 06/01/2012, 6.1.7600.16385
+
+[ClassInstall32]
+Addreg = WinUSBDeviceClassReg
+
+[WinUSBDeviceClassReg]
+HKR,,,0,"Universal Serial Bus devices"
+HKR,,Icon,,-20
 
 [Manufacturer]
-%ProviderName% = Switch2Display,NTamd64,NTarm64
+%ProviderName% = Switch2Display_WinUSB,NTamd64,NTarm64
 
-[Switch2Display.NTamd64]
-%DeviceName% = WinUSB_Install, USB\VID_057E&PID_3000
+[Switch2Display_WinUSB.NTamd64]
+%DeviceName% = USB_Install, USB\%DeviceID%
 
-[Switch2Display.NTarm64]
-%DeviceName% = WinUSB_Install, USB\VID_057E&PID_3000
+[Switch2Display_WinUSB.NTarm64]
+%DeviceName% = USB_Install, USB\%DeviceID%
 
-[WinUSB_Install]
+[USB_Install]
 Include = winusb.inf
 Needs   = WINUSB.NT
 
-[WinUSB_Install.HW]
-Include = winusb.inf
-Needs   = WINUSB.NT.HW
-AddReg  = WinUSB_AddReg
+[USB_Install.Services]
+Include    = winusb.inf
+AddService = WinUSB,0x00000002,WinUSB_ServiceInstall
 
-[WinUSB_AddReg]
+[WinUSB_ServiceInstall]
+DisplayName   = "WinUSB Service for Switch 2 Display"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WinUSB.sys
+
+[USB_Install.Wdf]
+KmdfService = WINUSB, WinUsb_Install
+
+[WinUsb_Install]
+KmdfLibraryVersion = 1.11
+
+[USB_Install.HW]
+AddReg = AddDeviceInterfaceGUID
+
+[AddDeviceInterfaceGUID]
 HKR,,DeviceInterfaceGUIDs,0x10000,%DeviceGUID%
-
-[WinUSB_Install.Services]
-Include = winusb.inf
-Needs   = WINUSB.NT.Services

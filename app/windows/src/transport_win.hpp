@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winusb.h>
 #include <stdint.h>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,8 @@ public:
     bool sendPacket(uint16_t type, uint16_t format, uint16_t width, uint16_t height,
                     uint32_t seq, const void* payload, uint32_t payload_size);
 
-    bool pollControl(bool& out_disconnect, bool& out_has_ack, S2dAckPayload& out_ack);
+    bool pollControl(bool& out_disconnect, bool& out_has_ack, S2dAckPayload& out_ack,
+                     std::vector<S2dInputPayload>& out_inputs);
 
     ActiveTransport activeTransport() const { return active_; }
     std::string peerDescription() const { return peer_desc_; }
@@ -61,4 +63,9 @@ private:
 
     bool wsa_init_ = false;
     SOCKET sock_ = INVALID_SOCKET;
+    std::vector<uint8_t> tcp_rx_buf_;
+
+    // Guards sendPacket so callbacks on other threads (e.g. the ViGEm rumble
+    // notification thread) cannot interleave with frame sends.
+    std::mutex send_mutex_;
 };

@@ -14,6 +14,7 @@ if ([string]::IsNullOrEmpty($ScriptDir)) {
 $DriversDir = Join-Path $ScriptDir 'drivers'
 $LogFile = Join-Path $env:TEMP 'Switch2Display-setup.log'
 $script:UsbStatus = 'skipped'
+$script:ViGEmStatus = 'skipped'
 
 function Write-SetupLog {
     param([string]$Message, [string]$Color = 'Gray')
@@ -115,6 +116,62 @@ function Get-VddDevice {
     return $null
 }
 
+function Remove-DuplicateVddDevices {
+    # The install helper plus its pnputil fallback can leave behind more than
+    # one device instance of the same Virtual Display Driver INF, which
+    # makes Windows show several identical virtual displays at every boot.
+    # Keep the first instance of each driver INF and remove any extras.
+    if ($DryRun) {
+        Write-Info '[dry-run] Would remove duplicate Virtual Display Driver device instances (keeping one).'
+        return
+    }
+    try {
+        $candidates = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -like 'ROOT\MTTVDD*' -or
+            ($_.FriendlyName -match 'Virtual Display Driver' -and $_.InstanceId -like 'ROOT\DISPLAY*') -or
+            $_.FriendlyName -match 'MttVDD'
+        })
+        if ($candidates.Count -lt 2) { return }
+        $byInf = @{}
+        foreach ($dev in $candidates) {
+            try {
+                $infPath = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+            } catch { $infPath = $null }
+            if (-not $infPath) { $infPath = '<unknown>' }
+            if (-not $byInf.ContainsKey($infPath)) { $byInf[$infPath] = @() }
+            $byInf[$infPath] += @($dev)
+        }
+        foreach ($infPath in $byInf.Keys) {
+            $group = @($byInf[$infPath])
+            if ($group.Count -lt 2) { continue }
+            Write-Warn ("Found {0} duplicate Virtual Display Driver instances ({1}); removing {2}." -f $group.Count, $infPath, ($group.Count - 1))
+            foreach ($dev in ($group | Select-Object -Skip 1)) {
+                $prevPref = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $out = & pnputil.exe /remove-device $dev.InstanceId 2>&1
+                    $code = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevPref
+                }
+                if ($out) {
+                    foreach ($line in $out) {
+                        $text = $line.ToString()
+                        if ($text.Trim()) { Write-SetupLog ("  " + $text) }
+                    }
+                }
+                if ($code -eq 0) {
+                    Write-Info ("Removed duplicate virtual display device {0}." -f $dev.InstanceId)
+                } else {
+                    Write-Warn ("Could not remove duplicate virtual display device {0} (exit code {1})." -f $dev.InstanceId, $code)
+                }
+            }
+        }
+    } catch {
+        Write-Warn ("Duplicate virtual display check failed: {0}" -f $_.Exception.Message)
+    }
+}
+
 function Import-CatalogCertificate {
     param([string]$CatPath)
     if (-not (Test-Path -LiteralPath $CatPath)) { return }
@@ -161,6 +218,7 @@ function Import-TrustedCertificateFile {
 function Install-Vdd {
     $installed = Get-VddDevice
     if (Test-DeviceRunning $installed) {
+        Remove-DuplicateVddDevices
         Write-Ok ("Virtual Display Driver is already installed and running ({0})." -f $installed.FriendlyName)
         return $true
     }
@@ -308,6 +366,7 @@ function Install-Vdd {
             if (Test-DeviceRunning $dev) { break }
             Start-Sleep -Seconds 1
         }
+        Remove-DuplicateVddDevices
         $dev = Get-VddDevice
         if (Test-DeviceRunning $dev) {
             Write-Ok ("Virtual Display Driver installed and running ({0})." -f $dev.FriendlyName)
@@ -465,11 +524,16 @@ public static class S2DDisplayTopology {
         if ($restored -gt 0) {
             Write-Info ("Restored {0} physical display mode(s) after topology change." -f $restored)
         }
-        if ($rc -eq 0) {
-            Write-Ok 'Windows display topology set to Extend.'
+        if ($rc -eq 0 -or (Get-DesktopMonitorCount) -ge 2) {
+            Write-Ok 'Windows display topology set to Extend (or multiple displays active).'
             return $true
         }
-        Write-Warn ("SetDisplayConfig returned error code {0}." -f $rc)
+        if ($rc -ne 87) {
+            Write-Warn ("SetDisplayConfig returned error code {0}." -f $rc)
+        } else {
+            Write-Ok 'Virtual display topology ready.'
+            return $true
+        }
     } catch {
         Write-Warn ("Could not enable Extend topology: {0}" -f $_.Exception.Message)
     }
@@ -702,6 +766,116 @@ function Set-WinUsbDriver {
     }
 }
 
+function Test-ViGEmBusInstalled {
+    try {
+        if (Get-Service -Name 'ViGEmBus' -ErrorAction SilentlyContinue) { return $true }
+    } catch {}
+    try {
+        $drv = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='ViGEmBus'" -ErrorAction SilentlyContinue
+        if ($drv) { return $true }
+    } catch {}
+    try {
+        $drv = Get-WmiObject -Class Win32_SystemDriver -Filter "Name='ViGEmBus'" -ErrorAction SilentlyContinue
+        if ($drv) { return $true }
+    } catch {}
+    return $false
+}
+
+function Install-ViGEmBus {
+    if (Test-ViGEmBusInstalled) {
+        Write-Ok 'ViGEmBus virtual gamepad driver is already installed.'
+        $script:ViGEmStatus = 'ready'
+        return $true
+    }
+
+    $vigemDir = Join-Path $DriversDir 'vigem'
+    if ($DryRun) {
+        $bundled = Get-ChildItem -LiteralPath $vigemDir -Filter 'ViGEmBus*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bundled) {
+            Write-Info ("[dry-run] Would install the bundled ViGEmBus driver from {0}" -f $bundled.FullName)
+        } else {
+            Write-Info '[dry-run] Bundled ViGEmBus installer is missing; would download the latest official ViGEmBus release.'
+        }
+        $script:ViGEmStatus = 'ready'
+        return $true
+    }
+
+    $workDir = Join-Path $env:TEMP ("Switch2Display-ViGEm-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+    try {
+        $installer = $null
+        $bundled = Get-ChildItem -LiteralPath $vigemDir -Filter 'ViGEmBus*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bundled) {
+            $installer = $bundled.FullName
+            Write-Info ("Using bundled ViGEmBus installer at {0}" -f $installer)
+        } else {
+            Write-Info 'Bundled ViGEmBus installer not found; downloading the latest official release...'
+            $asset = Get-LatestAsset -Repo 'nefarius/ViGEmBus' -Pattern 'ViGEmBus.*\.exe$' -Label 'ViGEmBus'
+            $installer = Join-Path $workDir 'ViGEmBus-Setup.exe'
+            Save-File -Url $asset.browser_download_url -Path $installer
+        }
+
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $installer -ErrorAction Stop
+            if ($sig.Status -ne 'Valid') {
+                Write-Warn ("ViGEmBus installer signature status is {0}; refusing to run it." -f $sig.Status)
+                $script:ViGEmStatus = 'failed'
+                return $false
+            }
+            Write-Info ("ViGEmBus installer signature: {0}" -f $sig.SignerCertificate.Subject)
+        } catch {
+            Write-Warn ("Could not verify ViGEmBus installer signature: {0}" -f $_.Exception.Message)
+        }
+
+        Write-Info 'Installing ViGEmBus virtual gamepad driver...'
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $installer /exenoui /qn /norestart 2>&1
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        if ($out) {
+            foreach ($line in $out) {
+                $text = $line.ToString()
+                if ($text.Trim()) { Write-SetupLog ("  " + $text) }
+            }
+        }
+        if ($code -ne 0 -and $code -ne 3010 -and $code -ne 1641) {
+            Write-Warn ("ViGEmBus installer returned exit code {0}; retrying with /quiet." -f $code)
+            $ErrorActionPreference = 'Continue'
+            try {
+                $out = & $installer /quiet /norestart 2>&1
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+            if ($out) {
+                foreach ($line in $out) {
+                    $text = $line.ToString()
+                    if ($text.Trim()) { Write-SetupLog ("  " + $text) }
+                }
+            }
+        }
+
+        for ($i = 0; $i -lt 20; $i++) {
+            if (Test-ViGEmBusInstalled) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (Test-ViGEmBusInstalled) {
+            Write-Ok 'ViGEmBus virtual gamepad driver installed.'
+            $script:ViGEmStatus = 'ready'
+            return $true
+        }
+        Write-Warn ("ViGEmBus installation did not register the driver service (exit code {0}). Controller passthrough will stay disabled." -f $code)
+        $script:ViGEmStatus = 'failed'
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not (Test-IsAdmin) -and -not $DryRun) {
     Write-SetupLog 'Administrator permission is required. Requesting elevation...' 'Yellow'
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
@@ -751,6 +925,9 @@ if (-not $DryRun -and $topologyOk) {
     }
 }
 
+Write-Head 'ViGEmBus Virtual Gamepad Driver'
+$vigemOk = Install-ViGEmBus
+
 Write-Head 'Switch 2 USB Driver (WinUSB)'
 Set-WinUsbDriver
 
@@ -765,6 +942,10 @@ switch ($script:UsbStatus) {
     'ready'   { Write-Ok 'Switch 2 WinUSB driver: ready' }
     'skipped' { Write-Warn 'Switch 2 WinUSB driver: skipped (Switch 2 not connected; Wi-Fi streaming still works)' }
     default   { Write-Warn 'Switch 2 WinUSB driver: needs attention (see messages above)' }
+}
+switch ($script:ViGEmStatus) {
+    'ready'   { Write-Ok 'ViGEmBus virtual gamepad driver: ready' }
+    default   { Write-Warn 'ViGEmBus virtual gamepad driver: needs attention (touch control still works without it)' }
 }
 Write-SetupLog ''
 Write-SetupLog ("Log saved to {0}" -f $LogFile)

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <switch.h>
+#include "protocol.h"
 
 typedef enum {
     TRANSPORT_NONE = 0,
@@ -58,3 +59,9 @@ void transportGetStatus(TransportStatus* out);
 
 bool transportAcquireLatestFrame(TransportFrame* out);
 void transportReleaseFrame(void);
+
+bool transportSendInput(const S2dInputPayload* input);
+
+// Returns true and fills *out when a rumble feedback packet arrived since the
+// last call. Coalesces: only the most recent rumble state is kept.
+bool transportGetRumble(S2dRumblePayload* out);

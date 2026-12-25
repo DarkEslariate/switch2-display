@@ -99,6 +99,12 @@ typedef struct {
     int tcp_listen_fd;
     int tcp_client_fd;
     int udp_disc_fd;
+
+    Mutex tx_lock;
+
+    Mutex rumble_lock;
+    bool rumble_pending;
+    S2dRumblePayload rumble;
 } TransportState;
 
 static TransportState g_tr;
@@ -260,11 +266,80 @@ static void sendAck(TransportKind kind, int tcp_fd, uint32_t status, uint32_t rc
     memcpy(pkt, &hdr, sizeof(hdr));
     memcpy(pkt + sizeof(hdr), &body, sizeof(body));
 
-    if (kind == TRANSPORT_TCP && tcp_fd >= 0) {
+    mutexLock(&g_tr.tx_lock);
+    if (kind == TRANSPORT_TCP && tcp_fd >= 0 && g_tr.tcp_client_fd == tcp_fd) {
         send(tcp_fd, pkt, sizeof(pkt), 0);
     } else if (kind == TRANSPORT_USB) {
-        usbSw2Write(pkt, sizeof(pkt));
+        if (usbSw2IsConfigured())
+            usbSw2Write(pkt, sizeof(pkt));
     }
+    mutexUnlock(&g_tr.tx_lock);
+}
+
+bool transportSendInput(const S2dInputPayload* input) {
+    if (!input)
+        return false;
+
+    S2dPacketHeader hdr = {
+        .magic = S2D_MAGIC,
+        .version = S2D_VERSION,
+        .type = S2D_PKT_INPUT,
+        .format = S2D_FMT_NONE,
+        .width = 0,
+        .height = 0,
+        .flags = 0,
+        .seq = 0,
+        .payload_size = sizeof(S2dInputPayload),
+    };
+    uint8_t pkt[sizeof(hdr) + sizeof(S2dInputPayload)];
+    memcpy(pkt, &hdr, sizeof(hdr));
+    memcpy(pkt + sizeof(hdr), input, sizeof(*input));
+
+    bool ok = false;
+    mutexLock(&g_tr.tx_lock);
+    TransportKind kind = TRANSPORT_NONE;
+    mutexLock(&g_tr.status_lock);
+    if (g_tr.status.connected)
+        kind = g_tr.status.active_kind;
+    mutexUnlock(&g_tr.status_lock);
+
+    if (kind == TRANSPORT_TCP) {
+        int fd = g_tr.tcp_client_fd;
+        if (fd >= 0) {
+            ssize_t n = send(fd, pkt, sizeof(pkt), 0);
+            ok = (n == (ssize_t)sizeof(pkt));
+        }
+    } else if (kind == TRANSPORT_USB) {
+        if (usbSw2IsConfigured())
+            ok = (usbSw2Write(pkt, sizeof(pkt)) == sizeof(pkt));
+    }
+    mutexUnlock(&g_tr.tx_lock);
+    return ok;
+}
+
+bool transportGetRumble(S2dRumblePayload* out) {
+    if (!out)
+        return false;
+    bool has = false;
+    mutexLock(&g_tr.rumble_lock);
+    if (g_tr.rumble_pending) {
+        *out = g_tr.rumble;
+        g_tr.rumble_pending = false;
+        has = true;
+    }
+    mutexUnlock(&g_tr.rumble_lock);
+    return has;
+}
+
+static void storeRumble(const uint8_t* payload, uint32_t size) {
+    if (!payload || size != sizeof(S2dRumblePayload))
+        return;
+    S2dRumblePayload rp;
+    memcpy(&rp, payload, sizeof(rp));
+    mutexLock(&g_tr.rumble_lock);
+    g_tr.rumble = rp;
+    g_tr.rumble_pending = true;
+    mutexUnlock(&g_tr.rumble_lock);
 }
 
 static void clearPacketQueue(void) {
@@ -696,6 +771,11 @@ static void runTcpSession(int fd, uint8_t* rx_buf) {
         if (hdr.type == S2D_PKT_DISCONNECT)
             break;
 
+        if (hdr.type == S2D_PKT_RUMBLE) {
+            storeRumble(rx_buf, hdr.payload_size);
+            continue;
+        }
+
         if (!enqueuePacket(&hdr, rx_buf))
             break;
     }
@@ -707,11 +787,13 @@ static void runTcpSession(int fd, uint8_t* rx_buf) {
     };
     enqueuePacket(&bye, NULL);
 
+    mutexLock(&g_tr.tx_lock);
     if (g_tr.disconnect_flag)
         send(fd, &bye, sizeof(bye), 0);
-
     close(fd);
-    g_tr.tcp_client_fd = -1;
+    if (g_tr.tcp_client_fd == fd)
+        g_tr.tcp_client_fd = -1;
+    mutexUnlock(&g_tr.tx_lock);
     audioResetRing();
 
     mutexLock(&g_tr.status_lock);
@@ -725,6 +807,25 @@ static void runTcpSession(int fd, uint8_t* rx_buf) {
 static void usbReadReset(void) {
     g_tr.usb_urb_pending = false;
     g_tr.usb_urb_id = 0;
+}
+
+// Nuclear option for a wedged usb:ds session: tear the whole gadget down
+// and re-register it. usbDsExit/Initialize soft-detaches the USB device,
+// so Windows re-enumerates and every endpoint starts fresh - equivalent to
+// re-plugging the cable without the user having to do it.
+static void recoverUsbGadget(void) {
+    printf("[usb] re-arming USB gadget after repeated read failures\n");
+    usbSw2Exit();
+    svcSleepThread(200000000ULL);
+    const char* fail_step = "ok";
+    Result rc = usbSw2Initialize(S2D_USB_VID, S2D_USB_PID, &fail_step);
+    mutexLock(&g_tr.status_lock);
+    g_tr.status.usb_init_rc = rc;
+    g_tr.status.usb_available = R_SUCCEEDED(rc);
+    snprintf(g_tr.status.usb_fail_step, sizeof(g_tr.status.usb_fail_step),
+             "%s", fail_step ? fail_step : "");
+    mutexUnlock(&g_tr.status_lock);
+    usbReadReset();
 }
 
 static int usbReadChunk(u64 timeout_ns) {
@@ -840,6 +941,8 @@ static void runUsbSession(void) {
 
             if (hdr.type == S2D_PKT_DISCONNECT) {
                 keep_going = false;
+            } else if (hdr.type == S2D_PKT_RUMBLE) {
+                storeRumble(stream + sizeof(S2dPacketHeader), hdr.payload_size);
             } else {
                 keep_going = enqueuePacket(&hdr, stream + sizeof(S2dPacketHeader));
             }
@@ -880,8 +983,11 @@ static void runUsbSession(void) {
     };
     enqueuePacket(&bye, NULL);
 
-    if (g_tr.disconnect_flag && usbSw2IsConfigured())
+    if (g_tr.disconnect_flag && usbSw2IsConfigured()) {
+        mutexLock(&g_tr.tx_lock);
         usbSw2Write(&bye, sizeof(bye));
+        mutexUnlock(&g_tr.tx_lock);
+    }
 
     usbSw2CancelRead();
     usbReadReset();
@@ -901,6 +1007,7 @@ static void rxThreadMain(void* arg) {
     uint8_t* rx_buf = (uint8_t*)malloc(S2D_MAX_PAYLOAD);
     if (!rx_buf)
         return;
+    u32 usb_fail_streak = 0;
 
     while (!g_tr.stop_flag) {
         g_tr.disconnect_flag = false;
@@ -912,7 +1019,9 @@ static void rxThreadMain(void* arg) {
             socklen_t plen = sizeof(peer);
             int cfd = accept(g_tr.tcp_listen_fd, (struct sockaddr*)&peer, &plen);
             if (cfd >= 0) {
+                mutexLock(&g_tr.tx_lock);
                 g_tr.tcp_client_fd = cfd;
+                mutexUnlock(&g_tr.tx_lock);
                 runTcpSession(cfd, rx_buf);
                 continue;
             }
@@ -927,11 +1036,23 @@ static void rxThreadMain(void* arg) {
             if (cfg) {
                 int n = usbReadChunk(20000000ULL);
                 if (n > 0) {
+                    usb_fail_streak = 0;
                     runUsbSession();
                     continue;
                 } else if (n < 0) {
                     usbReadReset();
                     g_tr.usb_stream_have = 0;
+                    if (usbSw2IsConfigured()) {
+                        // Reads keep failing while the gadget claims to be
+                        // configured: re-arm everything so the next host
+                        // attempt hits a freshly enumerated device.
+                        if (++usb_fail_streak >= 3) {
+                            usb_fail_streak = 0;
+                            recoverUsbGadget();
+                        }
+                    } else {
+                        usb_fail_streak = 0;
+                    }
                 }
             } else {
                 if (g_tr.usb_urb_pending) {
@@ -1085,6 +1206,10 @@ bool transportStart(void) {
     mutexInit(&g_tr.frame_lock);
     condvarInit(&g_tr.frame_not_empty);
     mutexInit(&g_tr.audio_lock);
+    mutexInit(&g_tr.tx_lock);
+    mutexInit(&g_tr.rumble_lock);
+    g_tr.rumble_pending = false;
+    memset(&g_tr.rumble, 0, sizeof(g_tr.rumble));
 
     g_tr.cpu_pool[0] = (uint8_t*)malloc(S2D_MAX_PAYLOAD);
     g_tr.cpu_pool[1] = (uint8_t*)malloc(S2D_MAX_PAYLOAD);
@@ -1189,7 +1314,9 @@ void transportStop(void) {
         g_tr.audio_initialized = false;
     }
 
+    mutexLock(&g_tr.tx_lock);
     if (g_tr.tcp_client_fd >= 0) { close(g_tr.tcp_client_fd); g_tr.tcp_client_fd = -1; }
+    mutexUnlock(&g_tr.tx_lock);
     if (g_tr.tcp_listen_fd >= 0) { close(g_tr.tcp_listen_fd); g_tr.tcp_listen_fd = -1; }
     if (g_tr.udp_disc_fd >= 0)   { close(g_tr.udp_disc_fd);   g_tr.udp_disc_fd   = -1; }
 

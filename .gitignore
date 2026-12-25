@@ -17,3 +17,4 @@ reference/
 
 !drivers/vdd/nefconw.exe
 !drivers/usb/wdi-simple.exe
+!drivers/vigem/ViGEmBus_*.exe
