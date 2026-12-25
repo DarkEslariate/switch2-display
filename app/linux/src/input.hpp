@@ -38,6 +38,9 @@ public:
     bool gamepadActive() const { return gamepad_ready_; }
     bool pointerActive() const { return touch_ready_ || mouse_ready_; }
     void setRumbleCallback(RumbleCallback cb) { rumble_cb_ = std::move(cb); }
+    // Multiplier applied to Joy-Con 2 optical-mouse deltas (default 0.5;
+    // libinput/KDE accelerates relative motion more than Windows SendInput).
+    void setMouseSensitivity(float scale) { mouse_sensitivity_ = scale; }
 
 private:
     bool initGamepad();
@@ -53,5 +56,6 @@ private:
     bool touch_ready_ = false;
     bool mouse_ready_ = false;
     bool pad_is_x360_ = false;
+    float mouse_sensitivity_ = 0.5f;
     RumbleCallback rumble_cb_;
 };

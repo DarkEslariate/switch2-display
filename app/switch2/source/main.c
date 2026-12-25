@@ -668,7 +668,7 @@ int main(int argc, char* argv[]) {
                     line_dec,
                     line_aud,
                     "",
-                    "Waiting for Windows host companion to connect...",
+                    "Waiting for Windows/Linux host companion to connect...",
                     "",
                     "Hotkey (streaming): Plus + Minus or L + R + ZL + ZR to disconnect",
                     "Hotkey (streaming): Minus to toggle corner stats HUD",

@@ -385,6 +385,46 @@ void appendDictBool(DBusMessageIter* dict, const char* key, bool value) {
     dbus_message_iter_close_container(dict, &entry);
 }
 
+// Extract a string (or object path) value from the results dict of an
+// org.freedesktop.portal.Request::Response signal: (u response, a{sv} results).
+bool getResponseResultString(DBusMessage* msg, const char* key, std::string& out) {
+    DBusMessageIter it;
+    if (!dbus_message_iter_init(msg, &it))
+        return false;
+    if (dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_UINT32)
+        return false;
+    if (!dbus_message_iter_next(&it) ||
+        dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY)
+        return false;
+
+    DBusMessageIter results;
+    dbus_message_iter_recurse(&it, &results);
+    while (dbus_message_iter_get_arg_type(&results) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry;
+        dbus_message_iter_recurse(&results, &entry);
+        if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+            const char* k = nullptr;
+            dbus_message_iter_get_basic(&entry, &k);
+            if (k && std::strcmp(k, key) == 0 && dbus_message_iter_next(&entry) &&
+                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                DBusMessageIter var;
+                dbus_message_iter_recurse(&entry, &var);
+                int t = dbus_message_iter_get_arg_type(&var);
+                if (t == DBUS_TYPE_STRING || t == DBUS_TYPE_OBJECT_PATH) {
+                    const char* v = nullptr;
+                    dbus_message_iter_get_basic(&var, &v);
+                    if (v) {
+                        out = v;
+                        return true;
+                    }
+                }
+            }
+        }
+        dbus_message_iter_next(&results);
+    }
+    return false;
+}
+
 } // namespace
 
 class PortalCapture {
@@ -714,10 +754,8 @@ bool PortalCapture::init(const MonitorInfo& mon) {
         return false;
     }
     const char* req_path = nullptr;
-    const char* sess_path = nullptr;
     if (!dbus_message_get_args(reply, &derr,
                                DBUS_TYPE_OBJECT_PATH, &req_path,
-                               DBUS_TYPE_OBJECT_PATH, &sess_path,
                                DBUS_TYPE_INVALID)) {
         s2d::log("[capture] portal: CreateSession reply malformed: %s",
                  derr.message ? derr.message : "unknown error");
@@ -726,17 +764,26 @@ bool PortalCapture::init(const MonitorInfo& mon) {
         return false;
     }
     std::string create_req = req_path ? req_path : "";
-    session_path_ = sess_path ? sess_path : "";
     dbus_message_unref(reply);
 
     uint32_t response = 2;
     DBusMessage* rsp = waitResponse(create_req, response, 30000);
-    if (rsp)
-        dbus_message_unref(rsp);
-    if (response != 0) {
-        s2d::log("[capture] portal: CreateSession response %u", (unsigned)response);
+    if (!rsp) {
+        s2d::log("[capture] portal: CreateSession response timed out");
         return false;
     }
+    if (response != 0) {
+        s2d::log("[capture] portal: CreateSession response %u", (unsigned)response);
+        dbus_message_unref(rsp);
+        return false;
+    }
+    if (!getResponseResultString(rsp, "session_handle", session_path_)) {
+        s2d::log("[capture] portal: CreateSession response missing session_handle");
+        dbus_message_unref(rsp);
+        return false;
+    }
+    dbus_message_unref(rsp);
+    s2d::log("[capture] portal: session created");
 
     // 2. SelectSources: monitor (type 1), single source, embedded cursor (mode 2).
     std::string select_token = makeToken("select");
@@ -764,6 +811,7 @@ bool PortalCapture::init(const MonitorInfo& mon) {
     const char* sel_req_c = nullptr;
     if (dbus_message_get_args(reply, &derr, DBUS_TYPE_OBJECT_PATH, &sel_req_c,
                               DBUS_TYPE_INVALID)) {
+        s2d::log("[capture] portal: waiting for source selection...");
         response = 2;
         rsp = waitResponse(sel_req_c ? sel_req_c : "", response, 120000);
         if (rsp)
@@ -812,6 +860,7 @@ bool PortalCapture::init(const MonitorInfo& mon) {
     std::string start_req = start_req_c ? start_req_c : "";
     dbus_message_unref(reply);
 
+    s2d::log("[capture] portal: waiting for screen cast start...");
     response = 2;
     rsp = waitResponse(start_req, response, 120000);
     if (!rsp || response != 0) {
@@ -827,6 +876,7 @@ bool PortalCapture::init(const MonitorInfo& mon) {
         s2d::log("[capture] portal: no video stream returned");
         return false;
     }
+    s2d::log("[capture] portal: stream granted (node %u)", (unsigned)node_id_);
 
     // 4. OpenPipeWireRemote
     DBusMessage* fd_reply = nullptr;
@@ -897,11 +947,11 @@ bool PortalCapture::init(const MonitorInfo& mon) {
     spa_pod_frame frame;
     struct spa_rectangle def_rect = SPA_RECTANGLE(1920, 1080);
     struct spa_rectangle min_rect = SPA_RECTANGLE(2, 2);
-    struct spa_rectangle max_rect = SPA_RECTANGLE(1920, 1080);
-    struct spa_fraction def_fr = SPA_FRACTION(120, 1);
-    struct spa_fraction min_fr = SPA_FRACTION(1, 1);
-    struct spa_fraction max_fr = SPA_FRACTION(120, 1);
+    struct spa_rectangle max_rect = SPA_RECTANGLE(10000, 10000);
 
+    // Deliberately do not constrain framerate: KWin/portal producers advertise
+    // variable framerate (framerate 0/1) and a maxFramerate range, so a fixed
+    // client range can fail negotiation ("no more input formats").
     spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
     spa_pod_builder_add(&b,
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
@@ -911,8 +961,6 @@ bool PortalCapture::init(const MonitorInfo& mon) {
                                SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx),
         SPA_FORMAT_VIDEO_size,
         SPA_POD_CHOICE_RANGE_Rectangle(&def_rect, &min_rect, &max_rect),
-        SPA_FORMAT_VIDEO_framerate,
-        SPA_POD_CHOICE_RANGE_Fraction(&def_fr, &min_fr, &max_fr),
         0);
     spa_pod* params[1];
     params[0] = (spa_pod*)spa_pod_builder_pop(&b, &frame);
@@ -983,7 +1031,7 @@ void PortalCapture::shutdown() {
     if (dbus_) {
         if (!session_path_.empty()) {
             DBusMessage* m = dbus_message_new_method_call(
-                session_path_.c_str(), session_path_.c_str(), kSessionIface, "Close");
+                kPortalService, session_path_.c_str(), kSessionIface, "Close");
             if (m) {
                 dbus_connection_send(dbus_, m, nullptr);
                 dbus_connection_flush(dbus_);

@@ -53,7 +53,7 @@ It installs `/etc/udev/rules.d/71-switch2-display.rules` which:
 - grants non-root **libusb access to the Switch 2 USB device** `057E:3000` (the Linux equivalent of installing the WinUSB driver on Windows)
 - grants **`/dev/uinput` access** (group `input`) for the virtual gamepad, touch pointer and mouse
 
-It also adds your user to the `input` and `video` groups (log out and back in afterwards), loads the **`vkms`** module and makes sure **configfs** is mounted at `/sys/kernel/config`.
+It also adds your user to the `input` and `video` groups (log out and back in afterwards), loads the **`vkms`** module with its default virtual display (persisting it via `/etc/modules-load.d/switch2-display-vkms.conf`) and makes sure **configfs** is mounted at `/sys/kernel/config`.
 
 Notes:
 
@@ -88,7 +88,7 @@ Typical usage:
 | `--host <ip>` | Switch 2 IP for TCP; auto-discovered via UDP broadcast when omitted |
 | `--port <port>` | TCP/UDP port (default: `19815`) |
 | `--format <h264\|tile\|nv12\|rgb565>` | Video format (default: `h264`, falls back to `tile` automatically) |
-| `--bitrate <mbps>` | H.264 target bitrate in Mbps (default: `14`) |
+| `--bitrate <mbps>` | H.264 target bitrate in Mbps (default: `20`) |
 | `--720p` | Stream at 1280x720 |
 | `--width <w> --height <h>` | Exact stream size (even numbers, max 1920x1080) |
 | `--fps <n>` | Target FPS (default: `120`) |
@@ -97,6 +97,7 @@ Typical usage:
 | `--no-audio` | Disable audio loopback |
 | `--no-input` | Disable touch/controller/mouse passthrough |
 | `--pad <ds4\|x360>` | Virtual gamepad type (default: `ds4`) |
+| `--mouse-sensitivity <scale>` | Joy-Con 2 mouse sensitivity multiplier (default: `0.5`) |
 | `--drm` | Force KMS/DRM capture instead of the PipeWire portal |
 | `--help` | Usage summary |
 
@@ -106,9 +107,9 @@ The Windows-only options (`--gdi`, `--setup`, `--no-setup-prompt`, `--set-fps`, 
 
 ### Virtual display (VKMS)
 
-On startup the host creates a dedicated VKMS device through **configfs** at `/sys/kernel/config/vkms/s2d_vkms` (loading `vkms` with `create_default_dev=0` when it can), giving a private virtual monitor that desktops extend onto automatically. On clean exit, disconnect or `Ctrl+C` the configfs device is destroyed and the module is unloaded only if the app loaded it.
+`setup-linux.sh` loads the kernel **`vkms`** module, which creates the default `Virtual-1` DRM output (`/dev/dri/card0` on most systems). Desktops extend onto it automatically and the app captures it as a normal monitor without needing root. The virtual output advertises all standard modes including 1920x1080@60; on KDE Wayland (`kscreen-doctor`) and X11 (`xrandr`) the host automatically switches it to 1920x1080 (or the requested `--width`/`--height`/`--720p` target) before capture starts, otherwise set its resolution in your desktop's display settings. The host streams up to 1080p120. The Windows MttVDD driver's role is filled entirely by this kernel module — nothing else to install.
 
-The virtual connector advertises all standard modes up to 1920x1080@120; the host streams it at up to 1080p120. The Windows MttVDD driver's role is filled entirely by this kernel module — nothing else to install.
+When run as root (or if you create a configfs device manually), the host also supports creating a dedicated VKMS device through **configfs** at `/sys/kernel/config/vkms/s2d_vkms` and destroys it on clean exit. Unprivileged runs use the default VKMS card because configfs attribute files are root-owned.
 
 If `vkms` is unavailable for the running kernel (e.g. modules built for another kernel version), the host logs it and falls back to streaming the first secondary real monitor; or pick one explicitly with `--monitor`.
 
@@ -143,7 +144,7 @@ When connected, the host creates:
 - an **absolute pointer** device for the touchscreen, mapping the Switch 2 panel onto the streamed monitor inside the full desktop, with touch-and-hold = left click, plus a **relative mouse** for Joy-Con 2 mouse mode (`L`/`R` = left click, `ZL`/`ZR` = right click)
 - **rumble feedback**: gamepad force-feedback effects on the virtual pad are converted to `S2D_PKT_RUMBLE` and shake the real Switch controllers
 
-This needs `/dev/uinput` writable (group `input` — see setup) and the Switch 2 protocol v5 input packets; behavior matches the Windows host bit-for-bit, including deadzones, mouse clamping and mouse-mode button suppression.
+This needs `/dev/uinput` writable (group `input` — see setup) and the Switch 2 protocol v5 input packets; deadzones, clamping, DS4 mappings and mouse-mode button suppression match the Windows host. Joy-Con 2 relative mouse deltas are scaled by `0.5` by default because libinput/KDE accelerates relative devices more aggressively than Windows `SendInput`; adjust with `--mouse-sensitivity <scale>` if needed.
 
 ### Transport
 
@@ -165,7 +166,7 @@ This needs `/dev/uinput` writable (group `input` — see setup) and the Switch 2
 
 ## Troubleshooting
 
-- **`[display] vkms unavailable` / no virtual monitor:** the running kernel has no `vkms` module (common after a partial kernel update — modules exist only for other versions). Install the modules package for your running kernel or reboot into a kernel that has them. Until then, stream a real monitor with `--monitor <index>` (find the index with `--list`).
+- **`[display] vkms unavailable` / no virtual monitor:** the running kernel has no `vkms` module (common after a partial kernel update — modules exist only for other versions), or it was loaded with `create_default_dev=0`. Run `sudo ./setup-linux.sh` (reloads `vkms` with its default display) or install the modules package matching your running kernel. Until then, stream a real monitor with `--monitor <index>` (find the index with `--list`).
 - **`[input] uinput unavailable`:** check `ls -l /dev/uinput`, run setup, and make sure you logged out/in after being added to the `input` group.
 - **Portal never asks / capture fails:** your desktop needs a ScreenCast-capable `xdg-desktop-portal` backend (`-kde`, `-gnome`, `-gtk`, `-hyprland`, `-wlroots`). The GNOME portal only offers full-screen sharing. Use `--drm` only on non-NVIDIA systems.
 - **NVIDIA + `--drm`:** NVIDIA framebuffers cannot be read by the KMS backend; keep the portal path.

@@ -89,10 +89,25 @@ ensure_group() {
 # ---------------------------------------------------------------------------
 setup_vkms() {
     if have modprobe; then
-        if modprobe vkms create_default_dev=0 2>/dev/null; then
-            ok "loaded kernel module 'vkms' (no default device; the app creates a configfs VKMS display)"
-        elif modprobe vkms 2>/dev/null; then
-            ok "loaded kernel module 'vkms'"
+        # The app runs unprivileged, so a default VKMS device must exist.
+        # Reload if the module was previously loaded with create_default_dev=0.
+        local def=""
+        if [ -r /sys/module/vkms/parameters/create_default_dev ]; then
+            def="$(cat /sys/module/vkms/parameters/create_default_dev 2>/dev/null)"
+        fi
+        if [ "$def" = "N" ]; then
+            modprobe -r vkms 2>/dev/null || true
+        fi
+        if [ ! -e /sys/module/vkms ]; then
+            modprobe vkms 2>/dev/null || true
+        fi
+        if [ -e /sys/module/vkms ]; then
+            ok "loaded kernel module 'vkms' (virtual display is available to the app)"
+            if [ -d /etc/modules-load.d ]; then
+                printf '# Switch 2 Display virtual extended display\nvkms\n' \
+                    > /etc/modules-load.d/switch2-display-vkms.conf
+                ok "persisted vkms loading via /etc/modules-load.d/switch2-display-vkms.conf"
+            fi
         else
             warn "could not load kernel module 'vkms'"
             warn "install the kernel modules package matching your running kernel, then re-run setup."
@@ -102,11 +117,16 @@ setup_vkms() {
             warn "  or build it from the config: CONFIG_DRM_VKMS=m"
             warn "Streaming a real monitor still works without vkms (use --monitor <index>)."
         fi
+        if [ -r /sys/module/vkms/parameters/create_default_dev ] && \
+           [ "$(cat /sys/module/vkms/parameters/create_default_dev 2>/dev/null)" = "N" ]; then
+            warn "vkms is loaded with create_default_dev=0; the app cannot create a configfs"
+            warn "device without root. Reboot or run 'sudo modprobe -r vkms && sudo modprobe vkms'."
+        fi
     else
         warn "'modprobe' not found; load the vkms module manually"
     fi
 
-    # configfs must be mounted for the custom VKMS configfs device.
+    # configfs is only needed when running the app elevated; mount it if available.
     if [ -d /sys/kernel/config ]; then
         if grep -qs configfs /proc/mounts; then
             ok "configfs is mounted at /sys/kernel/config"
@@ -114,11 +134,9 @@ setup_vkms() {
             if mount -t configfs configfs /sys/kernel/config 2>/dev/null; then
                 ok "mounted configfs at /sys/kernel/config"
             else
-                warn "could not mount configfs (the app falls back to the default vkms device)"
+                warn "could not mount configfs"
             fi
         fi
-    else
-        warn "/sys/kernel/config does not exist (kernel without configfs?)"
     fi
 }
 

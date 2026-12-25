@@ -2,10 +2,12 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <glob.h>
 #include <string>
@@ -95,6 +97,130 @@ int runCommand(const std::vector<std::string>& args, bool quiet = true) {
         return WEXITSTATUS(status);
     return -1;
 }
+
+bool runCommandCapture(const std::vector<std::string>& args, std::string& out) {
+    out.clear();
+    if (args.empty())
+        return false;
+    int fds[2];
+    if (pipe(fds) != 0)
+        return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args)
+            argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0)
+        out.append(buf, (size_t)n);
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+std::string stripAnsi(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+            i += 2;
+            while (i < s.size() && !(s[i] >= '@' && s[i] <= '~'))
+                ++i;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+bool tryKscreenSetMode(const std::string& name, uint16_t w, uint16_t h) {
+    std::string listing;
+    std::vector<std::string> query_args;
+    query_args.emplace_back("kscreen-doctor");
+    query_args.emplace_back("-o");
+    if (!runCommandCapture(query_args, listing))
+        return false;
+    listing = stripAnsi(listing);
+
+    std::string mode_idx;
+    bool in_output = false;
+    size_t pos = 0;
+    while (pos < listing.size()) {
+        size_t eol = listing.find('\n', pos);
+        if (eol == std::string::npos)
+            eol = listing.size();
+        std::string line = listing.substr(pos, eol - pos);
+        pos = eol + 1;
+
+        if (line.rfind("Output:", 0) == 0) {
+            in_output = line.find(" " + name + " ") != std::string::npos;
+            continue;
+        }
+        if (!in_output || line.find("Modes:") == std::string::npos)
+            continue;
+
+        std::string needle = std::to_string((unsigned)w) + "x" +
+                             std::to_string((unsigned)h) + "@";
+        size_t p = line.find(needle);
+        if (p != std::string::npos) {
+            size_t colon = line.rfind(':', p);
+            if (colon != std::string::npos) {
+                size_t start = colon;
+                while (start > 0 && std::isdigit((unsigned char)line[start - 1]))
+                    --start;
+                if (start < colon)
+                    mode_idx = line.substr(start, colon - start);
+            }
+        }
+        break;
+    }
+    if (mode_idx.empty())
+        return false;
+    return runCommand({ "kscreen-doctor", "output." + name + ".mode." + mode_idx }) == 0;
+}
+
+} // namespace
+
+bool setDisplayMode(const std::string& output_name, uint16_t width, uint16_t height) {
+    if (output_name.empty() || width == 0 || height == 0)
+        return false;
+    if (tryKscreenSetMode(output_name, width, height))
+        return true;
+    const char* display = std::getenv("DISPLAY");
+    if (display && *display) {
+        std::string res = std::to_string((unsigned)width) + "x" +
+                          std::to_string((unsigned)height);
+        if (runCommand({ "xrandr", "--output", output_name, "--mode", res }) == 0)
+            return true;
+    }
+    return false;
+}
+
+namespace {
 
 std::string findVkmsCard() {
     glob_t g;
@@ -266,68 +392,67 @@ bool ensureVirtualDisplay() {
     if (g_state.active && !findVkmsCard().empty())
         return true;
 
+    // A default VKMS card (loaded by setup-linux.sh loading 'vkms') can be used
+    // directly without root; prefer it over creating a second configfs device.
+    std::string existing = findVkmsCard();
+    if (!existing.empty()) {
+        g_state.active = true;
+        g_state.card_path = existing;
+        s2d::log("[display] Using existing VKMS card %s", existing.c_str());
+        return true;
+    }
+
     bool module_present = pathExists("/sys/module/vkms");
     if (!module_present) {
-        // Prefer loading without the default VKMS device so we can create a
-        // named configfs device and remove exactly what we created.
+        // As root, prefer loading without the default VKMS device so we can
+        // create a named configfs device and remove exactly what we created.
         int rc = runCommand({ "modprobe", "vkms", "create_default_dev=0" });
         module_present = pathExists("/sys/module/vkms");
-        if (rc == 0 && module_present) {
-            g_state.module_loaded_by_us = true;
-        } else {
+        if (!(rc == 0 && module_present)) {
             // Older kernels may not know create_default_dev=0; load normally.
             rc = runCommand({ "modprobe", "vkms" });
             module_present = pathExists("/sys/module/vkms");
-            if (rc == 0 && module_present)
-                g_state.module_loaded_by_us = true;
         }
+        if (module_present)
+            g_state.module_loaded_by_us = true;
     }
 
-    if (!module_present) {
-        std::string existing = findVkmsCard();
-        if (!existing.empty()) {
+    if (module_present) {
+        // Configfs attribute files are always root-owned, so per-app device
+        // creation only works when running elevated.
+        if (geteuid() == 0) {
+            if (!isDir(kVkmsConfigRoot) && isDir("/sys/kernel/config"))
+                runCommand({ "mount", "-t", "configfs", "none", "/sys/kernel/config" });
+            if (isDir(kVkmsConfigRoot)) {
+                if (createConfigfsDevice()) {
+                    g_state.created_configfs = true;
+                    std::string card;
+                    if (waitForVkmsCard(card, 3000)) {
+                        g_state.active = true;
+                        g_state.card_path = card;
+                        s2d::log("[display] VKMS configfs device s2d_vkms ready on %s", card.c_str());
+                        return true;
+                    }
+                    s2d::log("[display] VKMS configfs device enabled but no DRM card appeared");
+                } else {
+                    s2d::log("[display] VKMS configfs device creation failed; "
+                             "trying default VKMS card");
+                }
+            }
+        }
+        std::string card;
+        if (waitForVkmsCard(card, 1500)) {
             g_state.active = true;
-            g_state.card_path = existing;
+            g_state.card_path = card;
+            s2d::log("[display] Using %s VKMS card %s",
+                     g_state.module_loaded_by_us ? "default" : "existing", card.c_str());
             return true;
         }
-        s2d::log("[display] VKMS unavailable (modprobe failed; install linux-modules and run as root "
-                 "or load vkms beforehand)");
-        return false;
     }
 
-    // Configfs is normally mounted by systemd; mount it ourselves if needed.
-    if (!isDir(kVkmsConfigRoot) && isDir("/sys/kernel/config")) {
-        runCommand({ "mount", "-t", "configfs", "none", "/sys/kernel/config" });
-    }
-
-    if (isDir(kVkmsConfigRoot)) {
-        if (createConfigfsDevice()) {
-            g_state.created_configfs = true;
-            std::string card;
-            if (waitForVkmsCard(card, 3000)) {
-                g_state.active = true;
-                g_state.card_path = card;
-                s2d::log("[display] VKMS configfs device s2d_vkms ready on %s (max 1920x1080 @ 120 Hz target)",
-                         card.c_str());
-                return true;
-            }
-            s2d::log("[display] VKMS configfs device enabled but no DRM card appeared");
-        } else {
-            s2d::log("[display] VKMS configfs device creation failed (need root); "
-                     "trying default VKMS card");
-        }
-    } else {
-        s2d::log("[display] VKMS configfs not available; trying default VKMS card");
-    }
-
-    std::string card;
-    if (waitForVkmsCard(card, 1500)) {
-        g_state.active = true;
-        g_state.card_path = card;
-        s2d::log("[display] Using %s VKMS card %s", g_state.module_loaded_by_us ? "default" : "existing",
-                 card.c_str());
-        return true;
-    }
+    s2d::log("[display] VKMS virtual display unavailable "
+             "(run sudo ./setup-linux.sh to load the vkms module; "
+             "stream a real monitor with --monitor <index> otherwise)");
     return false;
 }
 

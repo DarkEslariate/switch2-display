@@ -222,14 +222,18 @@ bool H264Encoder::tryInit(const char* name, uint16_t width, uint16_t height,
         av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
     } else if (nvenc) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;
-        av_opt_set(ctx->priv_data, "preset", "p1", 0);
-        av_opt_set(ctx->priv_data, "tune", "ull", 0);
+        // Use the balanced low-latency preset: p1/ull is much too blocky at
+        // 1080p120, while p5 still encodes well above 120 fps on modern GPUs.
+        av_opt_set(ctx->priv_data, "preset", "p5", 0);
+        av_opt_set(ctx->priv_data, "tune", "ll", 0);
         av_opt_set(ctx->priv_data, "rc", "cbr", 0);
         av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
         av_opt_set(ctx->priv_data, "delay", "0", 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
         av_opt_set(ctx->priv_data, "b_adapt", "0", 0);
         av_opt_set(ctx->priv_data, "rc-lookahead", "0", 0);
+        av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
+        av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
         av_opt_set(ctx->priv_data, "profile", "baseline", 0);
     } else if (x264) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;

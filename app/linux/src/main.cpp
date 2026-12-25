@@ -168,7 +168,7 @@ static void printUsage(const char* exe) {
         "  --port <port>                TCP/UDP port (default: %u)\n"
         "  --format <h264|tile|nv12|rgb565>\n"
         "                               Video format (default: h264 with auto fallback to tile)\n"
-        "  --bitrate <mbps>             H.264 target bitrate in Mbps (default: 14)\n"
+        "  --bitrate <mbps>             H.264 target bitrate in Mbps (default: 20)\n"
         "  --raw                        Disable LZ4 compression for nv12/rgb565\n"
         "  --width <w> --height <h>     Target stream dimensions (even, <= %u x %u)\n"
         "  --720p                       Shortcut for --width 1280 --height 720\n"
@@ -178,6 +178,7 @@ static void printUsage(const char* exe) {
         "  --no-audio                   Disable audio loopback streaming\n"
         "  --no-input                   Disable Switch 2 touch/controller/mouse passthrough\n"
         "  --pad <ds4|x360>             Virtual gamepad type (default: ds4, with gyro; x360 for XInput-only games)\n"
+        "  --mouse-sensitivity <scale>  Joy-Con 2 mouse sensitivity multiplier (default: 0.5)\n"
         "  --help                       Show this help\n",
         exe, (unsigned)S2D_TCP_PORT, (unsigned)S2D_MAX_WIDTH, (unsigned)S2D_MAX_HEIGHT);
 }
@@ -263,7 +264,8 @@ int main(int argc, char** argv) {
     uint16_t port = S2D_TCP_PORT;
     StreamCodec codec = StreamCodec::H264;
     bool codec_explicit = false;
-    uint32_t bitrate_mbps = 14;
+    uint32_t bitrate_mbps = 20;
+    float mouse_sensitivity = 0.5f;
     bool use_lz4 = true;
     uint16_t req_w = 0, req_h = 0;
     int max_fps = 120;
@@ -324,6 +326,13 @@ int main(int argc, char** argv) {
             if (p == "x360") pad_kind = PadKind::Xbox360;
             else if (p == "ds4") pad_kind = PadKind::DualShock4;
             else std::printf("[input] Unknown --pad value '%s' (use ds4 or x360), using ds4.\n", p.c_str());
+        } else if (a == "--mouse-sensitivity" && i + 1 < argc) {
+            float v = (float)std::atof(argv[++i]);
+            if (v >= 0.05f && v <= 4.0f)
+                mouse_sensitivity = v;
+            else
+                std::printf("[input] --mouse-sensitivity must be between 0.05 and 4.0; using %.2f.\n",
+                            (double)mouse_sensitivity);
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", a.c_str());
             return 1;
@@ -384,6 +393,42 @@ int main(int argc, char** argv) {
     if (monitor_idx < 0 || monitor_idx >= (int)monitors.size()) {
         std::fprintf(stderr, "Invalid monitor index %d.\n", monitor_idx);
         return 1;
+    }
+
+    // The VKMS default output boots at 1024x768; switch it to the target
+    // resolution (1080p by default, or the requested --width/--height/--720p)
+    // through the desktop session when possible.
+    {
+        const MonitorInfo& vm = monitors[monitor_idx];
+        if (vm.is_virtual) {
+            const bool explicit_dims = req_w > 0 && req_h > 0;
+            uint16_t want_w = explicit_dims ? req_w : (uint16_t)S2D_MAX_WIDTH;
+            uint16_t want_h = explicit_dims ? req_h : (uint16_t)S2D_MAX_HEIGHT;
+            want_w = (uint16_t)std::min<int>(want_w & ~1u, (int)S2D_MAX_WIDTH);
+            want_h = (uint16_t)std::min<int>(want_h & ~1u, (int)S2D_MAX_HEIGHT);
+            const std::string vm_name = vm.name;
+            if ((vm.width != want_w || vm.height != want_h) &&
+                setDisplayMode(vm_name, want_w, want_h)) {
+                s2d::log("[display] Configured virtual output %s to %ux%u",
+                         vm_name.c_str(), (unsigned)want_w, (unsigned)want_h);
+                std::this_thread::sleep_for(std::chrono::milliseconds(600));
+                auto updated = ScreenCapture::enumerateMonitors();
+                bool found = false;
+                int new_idx = -1;
+                for (size_t i = 0; i < updated.size(); i++) {
+                    if (updated[i].name == vm_name && updated[i].is_virtual) {
+                        found = true;
+                        new_idx = (int)i;
+                        break;
+                    }
+                }
+                if (found) {
+                    monitors = std::move(updated);
+                    monitor_idx = new_idx;
+                    printMonitors(monitors);
+                }
+            }
+        }
     }
 
     const MonitorInfo& target_mon = monitors[monitor_idx];
@@ -476,6 +521,7 @@ int main(int argc, char** argv) {
 
     InputInjector input;
     if (input_enabled) {
+        input.setMouseSensitivity(mouse_sensitivity);
         input.init(target_rect, desktop_rect, true, pad_kind);
         const char* pad_desc = (pad_kind == PadKind::Xbox360) ? "Xbox 360"
                                                               : "DualShock 4 (gyro)";
@@ -640,8 +686,10 @@ int main(int argc, char** argv) {
                 }
                 raw_mb.has_new = false;
             }
-            if (rep)
-                h264.forceKeyframe();
+            // Portal/PipeWire only delivers frames on damage, so static
+            // screens produce repeats. Do not force a keyframe for repeats:
+            // re-encoding an identical frame as IDR at 120 Hz starves each
+            // keyframe of bitrate and makes static content look blocky.
             if (fw <= 0 || fh <= 0 || frame.size() < (size_t)fw * (size_t)fh * 4u)
                 continue;
 

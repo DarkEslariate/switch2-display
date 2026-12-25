@@ -754,6 +754,10 @@ void InputInjector::update(const S2dInputPayload& input) {
         if (mouse_mode) {
             int dx = std::clamp((int)input.mouse_dx, -kMousePadMaxMove, kMousePadMaxMove);
             int dy = std::clamp((int)input.mouse_dy, -kMousePadMaxMove, kMousePadMaxMove);
+            if (mouse_sensitivity_ != 1.0f) {
+                dx = (int)std::lround((double)dx * (double)mouse_sensitivity_);
+                dy = (int)std::lround((double)dy * (double)mouse_sensitivity_);
+            }
             if (dx != 0 || dy != 0) {
                 im->mouse_w.rel(REL_X, dx);
                 im->mouse_w.rel(REL_Y, dy);
